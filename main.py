@@ -548,12 +548,11 @@ async def cmd_start(message: types.Message, command: CommandObject):
         "👋 <b>Бизнес-ассистент для Telegram</b>\n\n"
         "• 🗑 Отслеживание <b>удалённых</b> сообщений и медиа\n"
         "• ✏️ История <b>изменённых</b> сообщений (Было → Стало)\n"
-        "• 🔥 Перехват медиа при Reply до открытия\n"
+        "• 🔥 Чтобы сохранить одноразовое сообщение — ответьте на него до открытия\n"
         f"• 👥 За каждых <b>{REF_REQUIRED_30D_BUYERS} рефералов</b>, купивших подписку на 30 дней — <b>+{REF_REWARD_DAYS} дней</b> бесплатно!\n\n"
         "Выберите действие:"
     )
     await message.answer(text, reply_markup=main_menu_kb(user_id), parse_mode="HTML")
-
 
 @dp.callback_query(F.data == "back_main")
 async def cb_back_main(call: types.CallbackQuery):
