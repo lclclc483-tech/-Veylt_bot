@@ -6,20 +6,18 @@ import sqlite3
 from datetime import datetime, timedelta
 
 from aiogram import Bot, Dispatcher, F, types
-from aiogram.filters import CommandObject, CommandStart
+from aiogram.filters import Command, CommandObject, CommandStart
 from aiogram.types import (
     BufferedInputFile,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
-    LabeledPrice,
-    PreCheckoutQuery,
 )
 from dotenv import load_dotenv
 
 load_dotenv()
 
 # Токен бота от @BotFather
-BOT_TOKEN = os.getenv("BOT_TOKEN", "9006180139:AAFAt55t4NjD2Kjzx0NeX47bkHWM9KFIH2A").strip()
+BOT_TOKEN = os.getenv("BOT_TOKEN", "9006180139:AAHKc7QzzI69VkQrpMSKBGv9_XckzPdrE7s").strip()
 if not BOT_TOKEN:
     raise RuntimeError("Не задан BOT_TOKEN в .env или переменных окружения")
 
@@ -27,12 +25,18 @@ if not BOT_TOKEN:
 raw_channel_id = os.getenv("ARCHIVE_CHANNEL_ID", "-1005930391059").strip()
 ARCHIVE_CHANNEL_ID: int | None = int(raw_channel_id) if raw_channel_id else None
 
-# Настройки триала, тарифов (в Stars) и рефералки
+# ID администраторов через запятую в .env (например: ADMIN_IDS=123456789,987654321)
+raw_admin_ids = os.getenv("ADMIN_IDS", "6308727093").strip()
+ADMIN_IDS: set[int] = {
+    int(x.strip()) for x in raw_admin_ids.split(",") if x.strip().isdigit()
+}
+
+# Настройки триала, тарифов (под СБП) и рефералки
 TRIAL_DAYS = 3
 TARIFFS = {
-    "7": {"days": 7, "stars": 50, "title": "7 дней"},
-    "30": {"days": 30, "stars": 100, "title": "30 дней"},
-    "90": {"days": 90, "stars": 250, "title": "90 дней"},
+    "7": {"days": 7, "price_rub": 149, "title": "7 дней"},
+    "30": {"days": 30, "price_rub": 299, "title": "30 дней"},
+    "90": {"days": 90, "price_rub": 699, "title": "90 дней"},
 }
 REF_REQUIRED_30D_BUYERS = 3
 REF_REWARD_DAYS = 14
@@ -42,9 +46,21 @@ bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
 bot_username = ""
 
+# Состояние рассылки: админы, от которых ждём текст/пост для рассылки
+waiting_for_broadcast: set[int] = set()
+
 # --- БАЗА ДАННЫХ (SQLite) ---
 conn = sqlite3.connect("business_logs.db", check_same_thread=False)
 cursor = conn.cursor()
+
+cursor.execute("""
+CREATE TABLE IF NOT EXISTS users (
+    user_id INTEGER PRIMARY KEY,
+    username TEXT,
+    full_name TEXT,
+    joined_at TEXT
+)
+""")
 
 cursor.execute("""
 CREATE TABLE IF NOT EXISTS messages (
@@ -91,6 +107,76 @@ CREATE TABLE IF NOT EXISTS referral_progress (
 )
 """)
 conn.commit()
+
+
+def is_admin(user_id: int) -> bool:
+    return user_id in ADMIN_IDS
+
+
+def register_user(user: types.User | None):
+    if not user:
+        return
+    cursor.execute(
+        """
+        INSERT INTO users (user_id, username, full_name, joined_at)
+        VALUES (?, ?, ?, ?)
+        ON CONFLICT(user_id) DO UPDATE SET
+            username = excluded.username,
+            full_name = excluded.full_name
+        """,
+        (
+            user.id,
+            user.username or "",
+            user.full_name or "",
+            datetime.now().isoformat(),
+        ),
+    )
+    conn.commit()
+
+
+def get_all_user_ids() -> list[int]:
+    cursor.execute("SELECT user_id FROM users")
+    return [row[0] for row in cursor.fetchall()]
+
+
+def get_admin_stats() -> dict:
+    now_iso = datetime.now().isoformat()
+
+    cursor.execute("SELECT COUNT(*) FROM users")
+    total_users = cursor.fetchone()[0]
+
+    cursor.execute("SELECT COUNT(*) FROM subscriptions WHERE expires_at > ?", (now_iso,))
+    active_subs = cursor.fetchone()[0]
+
+    cursor.execute("SELECT COUNT(*) FROM subscriptions WHERE trial_used = 1")
+    trial_users = cursor.fetchone()[0]
+
+    cursor.execute("SELECT COUNT(DISTINCT owner_id) FROM connections")
+    connected_owners = cursor.fetchone()[0]
+
+    cursor.execute("SELECT COUNT(*) FROM connections")
+    total_connections = cursor.fetchone()[0]
+
+    cursor.execute("SELECT COUNT(*) FROM messages")
+    saved_messages = cursor.fetchone()[0]
+
+    cursor.execute("SELECT COUNT(*) FROM referrals")
+    total_referrals = cursor.fetchone()[0]
+
+    cursor.execute("SELECT COALESCE(SUM(total_rewarded_batches), 0) FROM referral_progress")
+    total_batches = cursor.fetchone()[0]
+
+    return {
+        "total_users": total_users,
+        "active_subs": active_subs,
+        "trial_users": trial_users,
+        "connected_owners": connected_owners,
+        "total_connections": total_connections,
+        "saved_messages": saved_messages,
+        "total_referrals": total_referrals,
+        "total_batches": total_batches,
+        "bonus_days_given": total_batches * REF_REWARD_DAYS,
+    }
 
 
 # --- ПОДПИСКИ И РЕФЕРАЛЫ ---
@@ -223,19 +309,37 @@ def main_menu_kb(user_id: int) -> InlineKeyboardMarkup:
             )
         ])
     buttons.extend([
-        [InlineKeyboardButton(text="⭐️ Купить подписку (Stars)", callback_data="tariffs")],
+        [InlineKeyboardButton(text="💳 Купить подписку (СБП)", callback_data="tariffs")],
         [InlineKeyboardButton(text="👥 Реферальная система", callback_data="referrals")],
         [InlineKeyboardButton(text="📊 Моя подписка", callback_data="my_sub")],
         [InlineKeyboardButton(text="📖 Инструкция", callback_data="guide")],
     ])
+    if is_admin(user_id):
+        buttons.append([InlineKeyboardButton(text="🛠 Админ-панель", callback_data="admin_panel")])
     return InlineKeyboardMarkup(inline_keyboard=buttons)
+
+
+def admin_panel_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="📈 Полная статистика", callback_data="admin_stats")],
+            [InlineKeyboardButton(text="📣 Сделать рассылку", callback_data="admin_broadcast")],
+            [InlineKeyboardButton(text="◀️ Назад в меню", callback_data="back_main")],
+        ]
+    )
+
+
+def admin_back_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[[InlineKeyboardButton(text="◀️ В админ-панель", callback_data="admin_panel")]]
+    )
 
 
 def tariffs_kb() -> InlineKeyboardMarkup:
     buttons = [
         [
             InlineKeyboardButton(
-                text=f"⭐️ {info['title']} — {info['stars']} Stars",
+                text=f"💳 {info['title']} — {info['price_rub']} ₽",
                 callback_data=f"buy_{key}",
             )
         ]
@@ -277,6 +381,15 @@ def get_media_info(msg: types.Message):
     if msg.sticker:
         return "sticker", msg.sticker.file_id
     return None, None
+
+
+def is_ephemeral_message(msg: types.Message) -> bool:
+    return bool(
+        getattr(msg, "has_protected_content", False)
+        or getattr(msg, "has_media_spoiler", False)
+        or (msg.photo and getattr(msg.photo[-1], "ttl_seconds", None))
+        or (msg.video and getattr(msg.video, "ttl_seconds", None))
+    )
 
 
 async def send_media_via_bot(
@@ -340,20 +453,13 @@ async def archive_media_to_channel(
     media_type: str,
     file_id: str,
 ):
-    """Отправляет ВСЕ медиа (включая одноразовые, в обе стороны) в архивный канал."""
+    """Отправляет ВСЕ медиа (включая одноразовые, в обе стороны) ТОЛЬКО в архивный канал."""
     if not ARCHIVE_CHANNEL_ID:
         return
 
     is_outgoing = bool(message.from_user and message.from_user.id == owner_id)
     direction = "➡️ <b>Исходящее (от владельца)</b>" if is_outgoing else "⬅️ <b>Входящее (от собеседника)</b>"
-
-    is_ephemeral = bool(
-        getattr(message, "has_protected_content", False)
-        or getattr(message, "has_media_spoiler", False)
-        or (message.photo and getattr(message.photo[-1], "ttl_seconds", None))
-        or (message.video and getattr(message.video, "ttl_seconds", None))
-    )
-    ephemeral_tag = "\n🔥 <b>Одноразовое / защищённое медиа</b>" if is_ephemeral else ""
+    ephemeral_tag = "\n🔥 <b>Одноразовое / защищённое медиа</b>" if is_ephemeral_message(message) else ""
 
     sender_label = format_sender_label(message.from_user)
     chat_title = message.chat.title or message.chat.full_name or str(message.chat.id)
@@ -381,6 +487,7 @@ async def archive_media_to_channel(
 # --- БИЗНЕС-ОБРАБОТЧИКИ ---
 @dp.business_connection()
 async def on_business_connect(connection: types.BusinessConnection):
+    register_user(connection.user)
     cursor.execute(
         "INSERT OR REPLACE INTO connections (connection_id, owner_id) VALUES (?, ?)",
         (connection.id, connection.user.id),
@@ -405,6 +512,7 @@ async def on_business_message(message: types.Message):
     if not row:
         bc = await bot.get_business_connection(conn_id)
         owner_id = bc.user.id
+        register_user(bc.user)
         cursor.execute(
             "INSERT OR REPLACE INTO connections (connection_id, owner_id) VALUES (?, ?)",
             (conn_id, owner_id),
@@ -418,21 +526,17 @@ async def on_business_message(message: types.Message):
 
     media_type, file_id = get_media_info(message)
 
-    # 1. Отправляем в ТГК ВСЕ медиа (включая одноразовые): и от владельца, и от собеседника
+    # 1. Все обычные и одноразовые медиа (в обе стороны) отправляем ТОЛЬКО в архивный канал
     if media_type and file_id:
         await archive_media_to_channel(message, owner_id, media_type, file_id)
 
-    # 2. Перехват медиа через ответ (Reply) до открытия
+    # 2. В личку пользователю — только перехват одноразового/защищённого медиа при Reply до открытия
     if message.from_user and message.from_user.id == owner_id and message.reply_to_message:
         replied = message.reply_to_message
         r_type, r_file_id = get_media_info(replied)
-        if r_file_id and (
-            replied.has_protected_content
-            or replied.has_media_spoiler
-            or r_type in ["photo", "video", "video_note", "voice", "animation", "audio", "document", "sticker"]
-        ):
+        if r_file_id and is_ephemeral_message(replied):
             sender_label = format_sender_label(replied.from_user)
-            caption = "🔥 <b>Перехвачено медиа при ответе (Reply)</b>"
+            caption = "🔥 <b>Перехвачено одноразовое / защищённое медиа при ответе (Reply)</b>"
             footer = f"👤 <b>Отправитель:</b> {sender_label}"
             await send_media_via_bot(bot, owner_id, r_type, r_file_id, caption=caption, footer=footer)
 
@@ -532,10 +636,94 @@ async def on_deleted_messages(deleted: types.BusinessMessagesDeleted):
             conn.commit()
 
 
+# --- АДМИН-ПАНЕЛЬ, СТАТИСТИКА И РАССЫЛКА ---
+def format_admin_stats_text() -> str:
+    s = get_admin_stats()
+    return (
+        "📈 <b>Полная статистика бота</b>\n\n"
+        f"👤 Всего пользователей: <b>{s['total_users']}</b>\n"
+        f"✅ Активных подписок: <b>{s['active_subs']}</b>\n"
+        f"🎁 Использовали триал: <b>{s['trial_users']}</b>\n"
+        f"💼 Владельцев с бизнес-подключением: <b>{s['connected_owners']}</b> (подключений: <b>{s['total_connections']}</b>)\n"
+        f"🗂 Сообщений в базе логов: <b>{s['saved_messages']}</b>\n"
+        f"👥 Всего рефералов: <b>{s['total_referrals']}</b>\n"
+        f"🏅 Выдано реферальных бонусов: <b>{s['total_batches']}</b> (<b>+{s['bonus_days_given']} дн.</b>)"
+    )
+
+
+def start_menu_text() -> str:
+    return (
+        "👋 <b>Бизнес-ассистент для Telegram</b>\n\n"
+        "• 🗑 Отслеживание <b>удалённых</b> сообщений и медиа\n"
+        "• ✏️ История <b>изменённых</b> сообщений (Было → Стало)\n"
+        "• 🔥 Чтобы сохранить одноразовое сообщение — ответьте на него до открытия\n"
+        f"• 👥 За каждых <b>{REF_REQUIRED_30D_BUYERS} рефералов</b>, купивших подписку на 30 дней — <b>+{REF_REWARD_DAYS} дней</b> бесплатно!\n\n"
+        "Выберите действие:"
+    )
+
+
+@dp.message(Command("admin"))
+async def cmd_admin(message: types.Message):
+    register_user(message.from_user)
+    if not is_admin(message.from_user.id):
+        return
+    waiting_for_broadcast.discard(message.from_user.id)
+    await message.answer(
+        "🛠 <b>Админ-панель</b>\n\nВыберите раздел:",
+        reply_markup=admin_panel_kb(),
+        parse_mode="HTML",
+    )
+
+
+@dp.callback_query(F.data == "admin_panel")
+async def cb_admin_panel(call: types.CallbackQuery):
+    if not is_admin(call.from_user.id):
+        await call.answer("Недостаточно прав.", show_alert=True)
+        return
+    waiting_for_broadcast.discard(call.from_user.id)
+    await call.message.edit_text(
+        "🛠 <b>Админ-панель</b>\n\nВыберите раздел:",
+        reply_markup=admin_panel_kb(),
+        parse_mode="HTML",
+    )
+    await call.answer()
+
+
+@dp.callback_query(F.data == "admin_stats")
+async def cb_admin_stats(call: types.CallbackQuery):
+    if not is_admin(call.from_user.id):
+        await call.answer("Недостаточно прав.", show_alert=True)
+        return
+    await call.message.edit_text(
+        format_admin_stats_text(),
+        reply_markup=admin_back_kb(),
+        parse_mode="HTML",
+    )
+    await call.answer()
+
+
+@dp.callback_query(F.data == "admin_broadcast")
+async def cb_admin_broadcast(call: types.CallbackQuery):
+    if not is_admin(call.from_user.id):
+        await call.answer("Недостаточно прав.", show_alert=True)
+        return
+    waiting_for_broadcast.add(call.from_user.id)
+    await call.message.edit_text(
+        "📣 <b>Рассылка пользователям</b>\n\n"
+        "Отправьте следующим сообщением текст (или пост), который нужно разослать всем пользователям из базы.\n"
+        "Для отмены нажмите кнопку ниже.",
+        reply_markup=admin_back_kb(),
+        parse_mode="HTML",
+    )
+    await call.answer()
+
+
 # --- ОБРАБОТЧИКИ МЕНЮ, ОПЛАТЫ И РЕФЕРАЛОВ ---
 @dp.message(CommandStart())
 async def cmd_start(message: types.Message, command: CommandObject):
     user_id = message.from_user.id
+    register_user(message.from_user)
+    waiting_for_broadcast.discard(user_id)
 
     if command.args and command.args.startswith("ref_"):
         try:
@@ -544,18 +732,63 @@ async def cmd_start(message: types.Message, command: CommandObject):
         except ValueError:
             pass
 
-    text = (
-        "👋 <b>Бизнес-ассистент для Telegram</b>\n\n"
-        "• 🗑 Отслеживание <b>удалённых</b> сообщений и медиа\n"
-        "• ✏️ История <b>изменённых</b> сообщений (Было → Стало)\n"
-        "• 🔥 Чтобы сохранить одноразовое сообщение — ответьте на него до открытия\n"
-        f"• 👥 За каждых <b>{REF_REQUIRED_30D_BUYERS} рефералов</b>, купивших подписку на 30 дней — <b>+{REF_REWARD_DAYS} дней</b> бесплатно!\n\n"
-        "Выберите действие:"
+    sent_msg = await message.answer(
+        start_menu_text(),
+        reply_markup=main_menu_kb(user_id),
+        parse_mode="HTML",
     )
-    await message.answer(text, reply_markup=main_menu_kb(user_id), parse_mode="HTML")
+
+    try:
+        await bot.pin_chat_message(
+            chat_id=message.chat.id,
+            message_id=sent_msg.message_id,
+            disable_notification=True,
+        )
+    except Exception as e:
+        logging.warning(f"Не удалось закрепить стартовое сообщение у {user_id}: {e}")
+
+
+@dp.message(lambda msg: msg.from_user and msg.from_user.id in waiting_for_broadcast)
+async def handle_broadcast_message(message: types.Message):
+    admin_id = message.from_user.id
+    if not is_admin(admin_id):
+        waiting_for_broadcast.discard(admin_id)
+        return
+
+    waiting_for_broadcast.discard(admin_id)
+    user_ids = get_all_user_ids()
+    status_msg = await message.answer(
+        f"⏳ Начинаю рассылку по <b>{len(user_ids)}</b> пользователям...",
+        parse_mode="HTML",
+    )
+
+    sent_count = 0
+    failed_count = 0
+
+    for uid in user_ids:
+        try:
+            await bot.copy_message(
+                chat_id=uid,
+                from_chat_id=message.chat.id,
+                message_id=message.message_id,
+            )
+            sent_count += 1
+        except Exception:
+            failed_count += 1
+        await asyncio.sleep(0.05)
+
+    await status_msg.edit_text(
+        f"✅ <b>Рассылка завершена!</b>\n\n"
+        f"• Доставлено: <b>{sent_count}</b>\n"
+        f"• Не доставлено (блок/ошибка): <b>{failed_count}</b>",
+        reply_markup=admin_back_kb(),
+        parse_mode="HTML",
+    )
+
 
 @dp.callback_query(F.data == "back_main")
 async def cb_back_main(call: types.CallbackQuery):
+    waiting_for_broadcast.discard(call.from_user.id)
     await call.message.edit_text(
         "🏠 <b>Главное меню</b>",
         reply_markup=main_menu_kb(call.from_user.id),
@@ -592,7 +825,7 @@ async def cb_referrals(call: types.CallbackQuery):
 async def cb_guide(call: types.CallbackQuery):
     text = (
         "📖 <b>Инструкция:</b>\n\n"
-        "1. Активируйте пробный период или оплатите подписку в Stars.\n"
+        "1. Активируйте пробный период или оплатите подписку по СБП.\n"
         "2. Скопируйте название бота @Veylt_bot\n"
         "3. Зайдите в профиль-изменить-автоматизация чатов-в поле встваьте название бота и нажмите добавить"
     )
@@ -636,7 +869,7 @@ async def cb_my_sub(call: types.CallbackQuery):
 @dp.callback_query(F.data == "tariffs")
 async def cb_tariffs(call: types.CallbackQuery):
     await call.message.edit_text(
-        "⭐️ <b>Выберите тариф (оплата в Telegram Stars):</b>",
+        "💳 <b>Выберите тариф (оплата по СБП):</b>",
         reply_markup=tariffs_kb(),
         parse_mode="HTML",
     )
@@ -651,61 +884,11 @@ async def cb_buy_tariff(call: types.CallbackQuery):
         await call.answer("Тариф не найден.", show_alert=True)
         return
 
-    prices = [LabeledPrice(label=f"Подписка на {tariff['title']}", amount=tariff["stars"])]
-
-    # Первая кнопка обязательно pay=True, второй ряд — кнопка "Назад" внутри самой карточки счёта
-    invoice_kb = InlineKeyboardMarkup(
-        inline_keyboard=[
-            [InlineKeyboardButton(text=f"Заплатить ⭐️ {tariff['stars']}", pay=True)],
-            [InlineKeyboardButton(text="◀️ Назад", callback_data="cancel_invoice")],
-        ]
+    # Здесь подключается генерация ссылки/платежа СБП через выбранный платёжный шлюз
+    await call.answer(
+        f"Тариф «{tariff['title']}» ({tariff['price_rub']} ₽): подключение СБП в работе.",
+        show_alert=True,
     )
-
-    await bot.send_invoice(
-        chat_id=call.from_user.id,
-        title=f"Подписка на {tariff['title']}",
-        description=f"Доступ ко всем функциям бизнес-ассистента на {tariff['days']} дней.",
-        payload=f"sub_{tariff['days']}",
-        provider_token="",
-        currency="XTR",
-        prices=prices,
-        reply_markup=invoice_kb,
-    )
-    await call.answer()
-
-
-@dp.callback_query(F.data == "cancel_invoice")
-async def cb_cancel_invoice(call: types.CallbackQuery):
-    try:
-        await call.message.delete()
-    except Exception:
-        pass
-    await call.answer()
-
-
-@dp.pre_checkout_query()
-async def on_pre_checkout(pre_checkout_query: PreCheckoutQuery):
-    await pre_checkout_query.answer(ok=True)
-
-
-@dp.message(F.successful_payment)
-async def on_successful_payment(message: types.Message):
-    payload = message.successful_payment.invoice_payload
-    if payload.startswith("sub_"):
-        days = int(payload.replace("sub_", ""))
-        buyer_id = message.from_user.id
-        new_exp = extend_subscription(buyer_id, days)
-
-        if days == 30:
-            await process_referral_reward_on_30d_purchase(buyer_id)
-
-        await message.answer(
-            f"🎉 <b>Оплата прошла успешно!</b>\n"
-            f"Подписка продлена на <b>{days} дн.</b>\n"
-            f"⏳ Активна до: <b>{new_exp.strftime('%d.%m.%Y %H:%M')}</b>",
-            reply_markup=main_menu_kb(buyer_id),
-            parse_mode="HTML",
-        )
 
 
 # --- ЗАПУСК НА СЕРВЕРЕ ---
