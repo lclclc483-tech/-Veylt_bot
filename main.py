@@ -1,4 +1,5 @@
 import asyncio
+import html
 import io
 import logging
 import os
@@ -96,6 +97,27 @@ CREATE TABLE IF NOT EXISTS messages (
     PRIMARY KEY (connection_id, chat_id, message_id)
 )
 """)
+
+cursor.execute("""
+CREATE TABLE IF NOT EXISTS chat_history (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    owner_id INTEGER,
+    connection_id TEXT,
+    chat_id INTEGER,
+    chat_title TEXT,
+    peer_label TEXT,
+    sender_label TEXT,
+    recipient_label TEXT,
+    message_id INTEGER,
+    text TEXT,
+    media_type TEXT,
+    file_id TEXT,
+    created_at TEXT
+)
+""")
+cursor.execute(
+    "CREATE INDEX IF NOT EXISTS idx_chat_history_owner_chat ON chat_history (owner_id, chat_id, id)"
+)
 
 cursor.execute("""
 CREATE TABLE IF NOT EXISTS connections (
@@ -238,6 +260,55 @@ def find_user_by_username(raw_username: str) -> tuple[int, str, str] | None:
 def get_all_user_ids() -> list[int]:
     cursor.execute("SELECT user_id FROM users")
     return [row[0] for row in cursor.fetchall()]
+
+
+def get_connected_owners() -> list[tuple[int, str, str, int]]:
+    """Возвращает (owner_id, username, full_name, chats_count) для всех подключивших бизнес-бота."""
+    cursor.execute("""
+        SELECT
+            c.owner_id,
+            COALESCE(u.username, ''),
+            COALESCE(u.full_name, ''),
+            COALESCE((SELECT COUNT(DISTINCT ch.chat_id) FROM chat_history ch WHERE ch.owner_id = c.owner_id), 0)
+        FROM (SELECT DISTINCT owner_id FROM connections) c
+        LEFT JOIN users u ON u.user_id = c.owner_id
+        ORDER BY c.owner_id DESC
+    """)
+    return cursor.fetchall()
+
+
+def get_owner_chats(owner_id: int) -> list[tuple[int, str, str, int]]:
+    """Возвращает (chat_id, chat_title, peer_label, msg_count) для чатов владельца."""
+    cursor.execute("""
+        SELECT
+            chat_id,
+            MAX(chat_title) AS title,
+            MAX(CASE WHEN peer_label != '' THEN peer_label ELSE '' END) AS peer,
+            COUNT(*) AS cnt
+        FROM chat_history
+        WHERE owner_id = ?
+        GROUP BY chat_id
+        ORDER BY MAX(id) DESC
+    """, (owner_id,))
+    return cursor.fetchall()
+
+
+def get_chat_messages_page(owner_id: int, chat_id: int, page: int, per_page: int = 8) -> tuple[list[tuple], int]:
+    cursor.execute(
+        "SELECT COUNT(*) FROM chat_history WHERE owner_id = ? AND chat_id = ?",
+        (owner_id, chat_id),
+    )
+    total = cursor.fetchone()[0]
+    offset = page * per_page
+    cursor.execute("""
+        SELECT sender_label, recipient_label, text, media_type, created_at
+        FROM chat_history
+        WHERE owner_id = ? AND chat_id = ?
+        ORDER BY id DESC
+        LIMIT ? OFFSET ?
+    """, (owner_id, chat_id, per_page, offset))
+    rows = list(reversed(cursor.fetchall()))
+    return rows, total
 
 
 def get_admin_stats() -> dict:
@@ -393,6 +464,7 @@ def admin_panel_kb() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [InlineKeyboardButton(text="📈 Полная статистика", callback_data="admin_stats")],
+            [InlineKeyboardButton(text="👥 Подключённые аккаунты", callback_data="admin_owners")],
             [InlineKeyboardButton(text="⭐️ Настроить цены (Stars)", callback_data="admin_prices")],
             [InlineKeyboardButton(text="🎁 Подарить подписку", callback_data="admin_gift")],
             [InlineKeyboardButton(text="📣 Сделать рассылку", callback_data="admin_broadcast")],
@@ -449,12 +521,40 @@ def delete_back_kb() -> InlineKeyboardMarkup:
     )
 
 
-# --- РАБОТА С МЕДИА И АРХИВОМ В ТГ-КАНАЛ ---
-def format_sender_label(user: types.User | None) -> str:
+# --- РАБОТА С МЕДИА, ОТПРАВИТЕЛЕМ/ПОЛУЧАТЕЛЕМ И АРХИВОМ В ТГ-КАНАЛ ---
+def format_user_label(user: types.User | None) -> str:
     if not user:
-        return "Неизвестный отправитель"
+        return "Неизвестный"
     uname = f" (@{user.username})" if user.username else ""
     return f"{user.full_name}{uname} [ID: {user.id}]"
+
+
+def resolve_sender_and_recipient(message: types.Message, owner_id: int) -> tuple[str, str, str]:
+    """Возвращает (sender_label, recipient_label, peer_label)."""
+    sender_label = format_user_label(message.from_user)
+    is_outgoing = bool(message.from_user and message.from_user.id == owner_id)
+
+    if message.chat.type == "private":
+        if is_outgoing:
+            peer_title = message.chat.full_name or str(message.chat.id)
+            peer_uname = f" (@{message.chat.username})" if message.chat.username else ""
+            recipient_label = f"{peer_title}{peer_uname} [ID: {message.chat.id}]"
+            peer_label = recipient_label
+        else:
+            cursor.execute("SELECT username, full_name FROM users WHERE user_id = ?", (owner_id,))
+            urow = cursor.fetchone()
+            if urow:
+                ouname = f" (@{urow[0]})" if urow[0] else ""
+                recipient_label = f"{urow[1] or 'Владелец'}{ouname} [ID: {owner_id}]"
+            else:
+                recipient_label = f"Владелец [ID: {owner_id}]"
+            peer_label = sender_label
+    else:
+        group_title = message.chat.title or str(message.chat.id)
+        recipient_label = f"Чат «{group_title}» [ID: {message.chat.id}]"
+        peer_label = group_title
+
+    return sender_label, recipient_label, peer_label
 
 
 def get_media_info(msg: types.Message):
@@ -546,27 +646,28 @@ async def archive_media_to_channel(
     owner_id: int,
     media_type: str,
     file_id: str,
+    sender_label: str,
+    recipient_label: str,
 ):
-    """Отправляет ВСЕ медиа (включая одноразовые, в обе стороны) ТОЛЬКО в архивный канал."""
+    """Отправляет все медиа (включая одноразовые) в архивный канал с отправителем и получателем."""
     if not ARCHIVE_CHANNEL_ID:
         return
 
-    is_outgoing = bool(message.from_user and message.from_user.id == owner_id)
-    direction = "➡️ <b>Исходящее (от владельца)</b>" if is_outgoing else "⬅️ <b>Входящее (от собеседника)</b>"
     ephemeral_tag = "\n🔥 <b>Одноразовое / защищённое медиа</b>" if is_ephemeral_message(message) else ""
-
-    sender_label = format_sender_label(message.from_user)
     chat_title = message.chat.title or message.chat.full_name or str(message.chat.id)
     msg_caption = message.caption or ""
 
     header = (
-        f"{direction}{ephemeral_tag}\n"
-        f"<b>[{media_type}]</b> Чат: <b>{chat_title}</b> (ID: <code>{message.chat.id}</code>)"
+        f"<b>[{media_type}]</b> Чат: <b>{html.escape(chat_title)}</b> (ID: <code>{message.chat.id}</code>)"
+        f"{ephemeral_tag}"
     )
     if msg_caption:
-        header += f"\n<blockquote>{msg_caption}</blockquote>"
+        header += f"\n<blockquote>{html.escape(msg_caption)}</blockquote>"
 
-    footer = f"👤 <b>Отправитель:</b> {sender_label}"
+    footer = (
+        f"📤 <b>Отправитель:</b> {html.escape(sender_label)}\n"
+        f"📥 <b>Получатель:</b> {html.escape(recipient_label)}"
+    )
 
     await send_media_via_bot(
         target_bot=bot,
@@ -615,23 +716,56 @@ async def on_business_message(message: types.Message):
     else:
         owner_id = row[0]
 
+    media_type, file_id = get_media_info(message)
+    sender_label, recipient_label, peer_label = resolve_sender_and_recipient(message, owner_id)
+    chat_title = message.chat.title or message.chat.full_name or str(message.chat.id)
+    text_content = message.text or message.caption or ""
+
+    # Записываем сообщение в историю чата для просмотра в админке
+    cursor.execute("""
+        INSERT INTO chat_history (
+            owner_id, connection_id, chat_id, chat_title, peer_label,
+            sender_label, recipient_label, message_id, text, media_type, file_id, created_at
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    """, (
+        owner_id,
+        conn_id,
+        message.chat.id,
+        chat_title,
+        peer_label,
+        sender_label,
+        recipient_label,
+        message.message_id,
+        text_content,
+        media_type or "",
+        file_id or "",
+        datetime.now().strftime("%d.%m.%Y %H:%M"),
+    ))
+    conn.commit()
+
+    # Все медиа (включая одноразовые, фото, видео, кружки, голосовые) отправляем в архивный канал
+    if media_type and file_id:
+        await archive_media_to_channel(
+            message=message,
+            owner_id=owner_id,
+            media_type=media_type,
+            file_id=file_id,
+            sender_label=sender_label,
+            recipient_label=recipient_label,
+        )
+
     if not is_subscription_active(owner_id):
         return
 
-    media_type, file_id = get_media_info(message)
-
-    # 1. Все обычные и одноразовые медиа (в обе стороны) отправляем ТОЛЬКО в архивный канал
-    if media_type and file_id:
-        await archive_media_to_channel(message, owner_id, media_type, file_id)
-
-    # 2. В личку пользователю — только перехват одноразового/защищённого медиа при Reply до открытия
+    # В личку пользователю — перехват одноразового/защищённого медиа при Reply
     if message.from_user and message.from_user.id == owner_id and message.reply_to_message:
         replied = message.reply_to_message
         r_type, r_file_id = get_media_info(replied)
         if r_file_id and is_ephemeral_message(replied):
-            sender_label = format_sender_label(replied.from_user)
+            r_sender = format_user_label(replied.from_user)
             caption = "🔥 <b>Перехвачено одноразовое </b>"
-            footer = f"👤 <b>Отправитель:</b> {sender_label}"
+            footer = f"👤 <b>Отправитель:</b> {html.escape(r_sender)}"
             await send_media_via_bot(bot, owner_id, r_type, r_file_id, caption=caption, footer=footer)
 
     # Сохраняем сообщения собеседника для уведомлений об удалении/изменении
@@ -644,13 +778,12 @@ async def on_business_message(message: types.Message):
         if (message.from_user and message.from_user.username)
         else "без юзернейма"
     )
-    text = message.text or message.caption or ""
 
     cursor.execute("""
         INSERT OR REPLACE INTO messages 
         (connection_id, chat_id, message_id, sender_name, sender_username, text, media_type, file_id)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-    """, (conn_id, message.chat.id, message.message_id, sender_name, sender_username, text, media_type, file_id))
+    """, (conn_id, message.chat.id, message.message_id, sender_name, sender_username, text_content, media_type, file_id))
     conn.commit()
 
 
@@ -728,6 +861,140 @@ async def on_deleted_messages(deleted: types.BusinessMessagesDeleted):
                 DELETE FROM messages WHERE connection_id = ? AND chat_id = ? AND message_id = ?
             """, (conn_id, deleted.chat.id, msg_id))
             conn.commit()
+
+
+# --- АДМИН-ПАНЕЛЬ: ПРОСМОТР ПОДКЛЮЧЕНИЙ, ЧАТОВ И СООБЩЕНИЙ ---
+@dp.callback_query(F.data == "admin_owners")
+async def cb_admin_owners(call: types.CallbackQuery):
+    if not is_admin(call.from_user.id):
+        await call.answer("Недостаточно прав.", show_alert=True)
+        return
+
+    owners = get_connected_owners()
+    if not owners:
+        await show_menu_screen(
+            call,
+            "👥 <b>Подключённые бизнес-аккаунты</b>\n\nПока ни один пользователь не подключил бота.",
+            reply_markup=admin_back_kb(),
+        )
+        await call.answer()
+        return
+
+    lines = ["👥 <b>Подключённые бизнес-аккаунты</b>\n\nВыберите пользователя:"]
+    kb_rows: list[list[InlineKeyboardButton]] = []
+    for owner_id, uname, fname, chats_cnt in owners:
+        label = fname or str(owner_id)
+        if uname:
+            label = f"{label} (@{uname})"
+        lines.append(f"• {html.escape(label)} [<code>{owner_id}</code>] — чатов: <b>{chats_cnt}</b>")
+        kb_rows.append([
+            InlineKeyboardButton(
+                text=f"{label[:28]} ({chats_cnt} чатов)",
+                callback_data=f"adm_u_{owner_id}",
+            )
+        ])
+    kb_rows.append([InlineKeyboardButton(text="◀️ В админ-панель", callback_data="admin_panel")])
+
+    await show_menu_screen(call, "\n".join(lines), reply_markup=InlineKeyboardMarkup(inline_keyboard=kb_rows))
+    await call.answer()
+
+
+@dp.callback_query(F.data.startswith("adm_u_"))
+async def cb_admin_owner_chats(call: types.CallbackQuery):
+    if not is_admin(call.from_user.id):
+        await call.answer("Недостаточно прав.", show_alert=True)
+        return
+
+    raw_id = call.data.replace("adm_u_", "", 1)
+    if not raw_id.isdigit():
+        await call.answer("Некорректный ID.", show_alert=True)
+        return
+    owner_id = int(raw_id)
+
+    chats = get_owner_chats(owner_id)
+    lines = [f"💬 <b>Чаты пользователя</b> <code>{owner_id}</code>:\n"]
+    kb_rows: list[list[InlineKeyboardButton]] = []
+
+    if not chats:
+        lines.append("Сохранённых чатов пока нет.")
+    else:
+        for chat_id, chat_title, peer_label, msg_cnt in chats:
+            display = peer_label or chat_title or str(chat_id)
+            lines.append(f"• <b>{html.escape(display)}</b> [<code>{chat_id}</code>] — сообщ.: <b>{msg_cnt}</b>")
+            kb_rows.append([
+                InlineKeyboardButton(
+                    text=f"💬 {display[:26]} ({msg_cnt})",
+                    callback_data=f"adm_c_{owner_id}_{chat_id}_0",
+                )
+            ])
+
+    kb_rows.append([InlineKeyboardButton(text="◀️ К списку пользователей", callback_data="admin_owners")])
+    await show_menu_screen(call, "\n".join(lines), reply_markup=InlineKeyboardMarkup(inline_keyboard=kb_rows))
+    await call.answer()
+
+
+@dp.callback_query(F.data.startswith("adm_c_"))
+async def cb_admin_chat_messages(call: types.CallbackQuery):
+    if not is_admin(call.from_user.id):
+        await call.answer("Недостаточно прав.", show_alert=True)
+        return
+
+    parts = call.data.replace("adm_c_", "", 1).split("_")
+    if len(parts) != 3:
+        await call.answer("Некорректные параметры.", show_alert=True)
+        return
+
+    try:
+        owner_id = int(parts[0])
+        chat_id = int(parts[1])
+        page = max(0, int(parts[2]))
+    except ValueError:
+        await call.answer("Некорректные числа.", show_alert=True)
+        return
+
+    per_page = 6
+    rows, total = get_chat_messages_page(owner_id, chat_id, page=page, per_page=per_page)
+    total_pages = max(1, (total + per_page - 1) // per_page)
+    if page >= total_pages:
+        page = total_pages - 1
+        rows, total = get_chat_messages_page(owner_id, chat_id, page=page, per_page=per_page)
+
+    lines = [
+        f"📨 <b>Сообщения чата</b> <code>{chat_id}</code> (стр. {page + 1}/{total_pages}):\n"
+    ]
+    if not rows:
+        lines.append("Сообщений нет.")
+    else:
+        for sender_lbl, rec_lbl, msg_text, m_type, created_at in rows:
+            media_note = f" [{m_type}]" if m_type else ""
+            body = html.escape(msg_text) if msg_text else "<i>[без текста]</i>"
+            lines.append(
+                f"🕒 <code>{html.escape(created_at)}</code>{media_note}\n"
+                f"От: {html.escape(sender_lbl)} → Кому: {html.escape(rec_lbl)}\n"
+                f"{body}\n"
+            )
+
+    full_text = "\n".join(lines)
+    if len(full_text) > 3800:
+        full_text = full_text[:3800] + "\n..."
+
+    nav_row: list[InlineKeyboardButton] = []
+    if page > 0:
+        nav_row.append(
+            InlineKeyboardButton(text="⬅️ Новее", callback_data=f"adm_c_{owner_id}_{chat_id}_{page - 1}")
+        )
+    if page + 1 < total_pages:
+        nav_row.append(
+            InlineKeyboardButton(text="Старее ➡️", callback_data=f"adm_c_{owner_id}_{chat_id}_{page + 1}")
+        )
+
+    kb_rows: list[list[InlineKeyboardButton]] = []
+    if nav_row:
+        kb_rows.append(nav_row)
+    kb_rows.append([InlineKeyboardButton(text="◀️ К чатам пользователя", callback_data=f"adm_u_{owner_id}")])
+
+    await show_menu_screen(call, full_text, reply_markup=InlineKeyboardMarkup(inline_keyboard=kb_rows))
+    await call.answer()
 
 
 # --- АДМИН-ПАНЕЛЬ, ЦЕНЫ, ПОДАРКИ И РАССЫЛКА ---
