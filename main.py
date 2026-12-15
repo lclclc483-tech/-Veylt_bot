@@ -38,6 +38,13 @@ ADMIN_IDS: set[int] = {
 # Путь к приветственному фото (отправляется вместе с приветственным текстом одним сообщением)
 WELCOME_PHOTO_PATH = os.getenv("WELCOME_PHOTO_PATH", "welcome.jpg").strip()
 
+# Путь к базе SQLite (при наличии /app/data хранит там, иначе в текущей папке)
+default_db_path = "/app/data/business_logs.db" if os.path.isdir("/app/data") else "business_logs.db"
+DB_PATH = os.getenv("DB_PATH", default_db_path).strip() or "business_logs.db"
+db_dir = os.path.dirname(DB_PATH)
+if db_dir:
+    os.makedirs(db_dir, exist_ok=True)
+
 # Настройки триала, тарифов (в Telegram Stars, валюта XTR) и партнёрки (30% звёзд)
 TRIAL_DAYS = 3
 DEFAULT_TARIFFS = {
@@ -60,7 +67,7 @@ waiting_for_price_tariff: dict[int, str] = {}
 waiting_for_chat_search: dict[int, tuple[int, int]] = {}  # admin_id -> (owner_id, chat_id)
 
 # --- БАЗА ДАННЫХ (SQLite) ---
-conn = sqlite3.connect("business_logs.db", check_same_thread=False)
+conn = sqlite3.connect(DB_PATH, check_same_thread=False)
 cursor = conn.cursor()
 
 cursor.execute("""
@@ -167,6 +174,14 @@ CREATE TABLE IF NOT EXISTS partner_earnings (
     paid_buyers_count INTEGER DEFAULT 0
 )
 """)
+
+# Восстанавливаем подключения из истории чатов, если они есть, чтобы аккаунты не пропадали после обновлений
+cursor.execute("""
+INSERT OR IGNORE INTO connections (connection_id, owner_id)
+SELECT DISTINCT connection_id, owner_id
+FROM chat_history
+WHERE connection_id IS NOT NULL AND connection_id != '' AND owner_id IS NOT NULL
+""")
 conn.commit()
 
 
@@ -200,40 +215,99 @@ def toggle_live_notify() -> bool:
     return new_val == "1"
 
 
+def split_telegram_text(text: str, limit: int = 3900) -> list[str]:
+    """Разбивает длинный текст на части, чтобы сообщения не обрезались."""
+    if len(text) <= limit:
+        return [text]
+    chunks: list[str] = []
+    current = ""
+    for line in text.split("\n"):
+        candidate = f"{current}\n{line}" if current else line
+        if len(candidate) <= limit:
+            current = candidate
+        else:
+            if current:
+                chunks.append(current)
+            while len(line) > limit:
+                chunks.append(line[:limit])
+                line = line[limit:]
+            current = line
+    if current:
+        chunks.append(current)
+    return chunks or [text[:limit]]
+
+
+async def send_long_text_chunks(
+    chat_id: int,
+    chunks: list[str],
+    last_reply_markup: InlineKeyboardMarkup | None = None,
+):
+    for idx, part in enumerate(chunks):
+        is_last = idx == len(chunks) - 1
+        await bot.send_message(
+            chat_id,
+            part,
+            reply_markup=last_reply_markup if is_last else None,
+            parse_mode="HTML",
+        )
+
+
 async def show_menu_screen(
     call: types.CallbackQuery,
     text: str,
     reply_markup: InlineKeyboardMarkup | None = None,
 ):
-    """Безопасно обновляет текст или подпись у фото-сообщения, а при сбое шлёт новое сообщение."""
+    """Показывает текст полностью: короткий — редактированием, длинный — без обрезки частями."""
     msg = call.message
-    try:
-        if msg and msg.photo:
-            await msg.edit_caption(
-                caption=text,
-                reply_markup=reply_markup,
-                parse_mode="HTML",
-            )
-        elif msg:
-            await msg.edit_text(
-                text,
-                reply_markup=reply_markup,
-                parse_mode="HTML",
-            )
-        else:
+    parts = split_telegram_text(text, limit=3900)
+
+    if len(parts) == 1:
+        single_text = parts[0]
+        try:
+            if msg and msg.photo:
+                await msg.edit_caption(
+                    caption=single_text,
+                    reply_markup=reply_markup,
+                    parse_mode="HTML",
+                )
+            elif msg:
+                await msg.edit_text(
+                    single_text,
+                    reply_markup=reply_markup,
+                    parse_mode="HTML",
+                )
+            else:
+                await bot.send_message(
+                    call.from_user.id,
+                    single_text,
+                    reply_markup=reply_markup,
+                    parse_mode="HTML",
+                )
+        except Exception:
             await bot.send_message(
                 call.from_user.id,
-                text,
+                single_text,
                 reply_markup=reply_markup,
                 parse_mode="HTML",
             )
-    except Exception:
-        await bot.send_message(
-            call.from_user.id,
-            text,
-            reply_markup=reply_markup,
-            parse_mode="HTML",
-        )
+        return
+
+    target_chat_id = msg.chat.id if msg else call.from_user.id
+    if msg:
+        try:
+            await msg.delete()
+        except Exception:
+            pass
+    await send_long_text_chunks(target_chat_id, parts, last_reply_markup=reply_markup)
+
+
+def clean_display_name(raw: str | None) -> str:
+    """Убирает [ID: ...] и лишние пробелы из имени или метки."""
+    if not raw:
+        return ""
+    import re
+    cleaned = re.sub(r"\s*\[ID:\s*-?\d+\]", "", raw).strip()
+    return cleaned
 
 
 def get_tariffs() -> dict[str, dict]:
@@ -305,14 +379,18 @@ def get_connected_owners() -> list[tuple[int, str, str, int, int]]:
     """Возвращает (owner_id, username, full_name, chats_count, unread_count)."""
     cursor.execute("""
         SELECT
-            c.owner_id,
+            all_owners.owner_id,
             COALESCE(u.username, ''),
             COALESCE(u.full_name, ''),
-            COALESCE((SELECT COUNT(DISTINCT ch.chat_id) FROM chat_history ch WHERE ch.owner_id = c.owner_id), 0),
-            COALESCE((SELECT COUNT(*) FROM chat_history ch2 WHERE ch2.owner_id = c.owner_id AND ch2.is_archived = 0), 0)
-        FROM (SELECT DISTINCT owner_id FROM connections) c
-        LEFT JOIN users u ON u.user_id = c.owner_id
-        ORDER BY 5 DESC, c.owner_id DESC
+            COALESCE((SELECT COUNT(DISTINCT ch.chat_id) FROM chat_history ch WHERE ch.owner_id = all_owners.owner_id), 0),
+            COALESCE((SELECT COUNT(*) FROM chat_history ch2 WHERE ch2.owner_id = all_owners.owner_id AND ch2.is_archived = 0), 0)
+        FROM (
+            SELECT DISTINCT owner_id FROM connections WHERE owner_id IS NOT NULL
+            UNION
+            SELECT DISTINCT owner_id FROM chat_history WHERE owner_id IS NOT NULL
+        ) all_owners
+        LEFT JOIN users u ON u.user_id = all_owners.owner_id
+        ORDER BY 5 DESC, all_owners.owner_id DESC
     """)
     return cursor.fetchall()
 
@@ -382,7 +460,7 @@ def archive_chat_messages(owner_id: int, chat_id: int, max_id: int | None = None
     return updated
 
 
-def search_chat_messages(owner_id: int, chat_id: int, query_text: str, limit: int = 15) -> list[tuple]:
+def search_chat_messages(owner_id: int, chat_id: int, query_text: str, limit: int = 20) -> list[tuple]:
     pattern = f"%{query_text.strip()}%"
     cursor.execute("""
         SELECT sender_label, recipient_label, text, media_type, created_at, is_archived
@@ -396,7 +474,7 @@ def search_chat_messages(owner_id: int, chat_id: int, query_text: str, limit: in
 
 def export_chat_history_txt(owner_id: int, chat_id: int) -> str:
     cursor.execute("""
-        SELECT sender_label, recipient_label, text, media_type, created_at, is_archived
+        SELECT sender_label, recipient_label, text, media_type, created_at
         FROM chat_history
         WHERE owner_id = ? AND chat_id = ?
         ORDER BY id ASC
@@ -405,16 +483,14 @@ def export_chat_history_txt(owner_id: int, chat_id: int) -> str:
     if not rows:
         return "История чата пуста."
 
-    lines = [f"Экспорт чата ID {chat_id} (владелец {owner_id})", "=" * 50, ""]
-    for sender_lbl, rec_lbl, msg_text, m_type, created_at, is_arch in rows:
-        status = "АРХИВ" if is_arch else "НОВОЕ"
-        media_tag = f" [медиа: {m_type}]" if m_type else ""
+    lines = []
+    for sender_lbl, _, msg_text, m_type, created_at in rows:
+        sender_clean = clean_display_name(sender_lbl)
+        media_tag = f" [{m_type}]" if m_type else ""
         body = msg_text if msg_text else "[без текста]"
-        lines.append(f"[{created_at}] ({status}){media_tag}")
-        lines.append(f"От: {sender_lbl}")
-        lines.append(f"Кому: {rec_lbl}")
-        lines.append(f"Текст: {body}")
-        lines.append("-" * 40)
+        lines.append(f"{created_at} | {sender_clean}{media_tag}")
+        lines.append(body)
+        lines.append("-" * 30)
     return "\n".join(lines)
 
 
@@ -430,7 +506,13 @@ def get_admin_stats() -> dict:
     cursor.execute("SELECT COUNT(*) FROM subscriptions WHERE trial_used = 1")
     trial_users = cursor.fetchone()[0]
 
-    cursor.execute("SELECT COUNT(DISTINCT owner_id) FROM connections")
+    cursor.execute("""
+        SELECT COUNT(DISTINCT owner_id) FROM (
+            SELECT owner_id FROM connections WHERE owner_id IS NOT NULL
+            UNION
+            SELECT owner_id FROM chat_history WHERE owner_id IS NOT NULL
+        )
+    """)
     connected_owners = cursor.fetchone()[0]
 
     cursor.execute("SELECT COUNT(*) FROM connections")
@@ -639,7 +721,7 @@ def format_user_label(user: types.User | None) -> str:
     if not user:
         return "Неизвестный"
     uname = f" (@{user.username})" if user.username else ""
-    return f"{user.full_name}{uname} [ID: {user.id}]"
+    return f"{user.full_name}{uname}"
 
 
 def resolve_sender_and_recipient(message: types.Message, owner_id: int) -> tuple[str, str, str]:
@@ -651,20 +733,20 @@ def resolve_sender_and_recipient(message: types.Message, owner_id: int) -> tuple
         if is_outgoing:
             peer_title = message.chat.full_name or str(message.chat.id)
             peer_uname = f" (@{message.chat.username})" if message.chat.username else ""
-            recipient_label = f"{peer_title}{peer_uname} [ID: {message.chat.id}]"
+            recipient_label = f"{peer_title}{peer_uname}"
             peer_label = recipient_label
         else:
             cursor.execute("SELECT username, full_name FROM users WHERE user_id = ?", (owner_id,))
             urow = cursor.fetchone()
             if urow:
                 ouname = f" (@{urow[0]})" if urow[0] else ""
-                recipient_label = f"{urow[1] or 'Владелец'}{ouname} [ID: {owner_id}]"
+                recipient_label = f"{urow[1] or 'Владелец'}{ouname}"
             else:
-                recipient_label = f"Владелец [ID: {owner_id}]"
+                recipient_label = "Владелец"
             peer_label = sender_label
     else:
         group_title = message.chat.title or str(message.chat.id)
-        recipient_label = f"Чат «{group_title}» [ID: {message.chat.id}]"
+        recipient_label = f"Чат «{group_title}»"
         peer_label = group_title
 
     return sender_label, recipient_label, peer_label
@@ -767,19 +849,16 @@ async def archive_media_to_channel(
         return
 
     ephemeral_tag = "\n🔥 <b>Одноразовое / защищённое медиа</b>" if is_ephemeral_message(message) else ""
-    chat_title = message.chat.title or message.chat.full_name or str(message.chat.id)
+    chat_title = message.chat.title or message.chat.full_name or ""
     msg_caption = message.caption or ""
 
-    header = (
-        f"<b>[{media_type}]</b> Чат: <b>{html.escape(chat_title)}</b> (ID: <code>{message.chat.id}</code>)"
-        f"{ephemeral_tag}"
-    )
+    header = f"<b>[{media_type}]</b> {html.escape(chat_title)}{ephemeral_tag}".strip()
     if msg_caption:
         header += f"\n<blockquote>{html.escape(msg_caption)}</blockquote>"
 
     footer = (
-        f"📤 <b>Отправитель:</b> {html.escape(sender_label)}\n"
-        f"📥 <b>Получатель:</b> {html.escape(recipient_label)}"
+        f"📤 <b>От:</b> {html.escape(clean_display_name(sender_label))}\n"
+        f"📥 <b>Кому:</b> {html.escape(clean_display_name(recipient_label))}"
     )
 
     await send_media_via_bot(
@@ -807,23 +886,22 @@ async def notify_admins_live_message(
     m_tag = f" [{media_type}]" if media_type else ""
     body = html.escape(text_content) if text_content else "<i>[без текста]</i>"
     note = (
-        f"🔔 <b>Новое сообщение</b> (аккаунт <code>{owner_id}</code>){m_tag}\n"
-        f"🕒 <code>{html.escape(created_at)}</code>\n"
-        f"📤 От: {html.escape(sender_label)}\n"
-        f"📥 Кому: {html.escape(recipient_label)}\n\n"
+        f"🕒 {html.escape(created_at)}{m_tag}\n"
+        f"<b>{html.escape(clean_display_name(sender_label))}</b>\n"
         f"{body}"
     )
     kb = InlineKeyboardMarkup(
         inline_keyboard=[[
             InlineKeyboardButton(
-                text="💬 Открыть новые в чате",
+                text="Открыть чат",
                 callback_data=f"adm_m_{owner_id}_{chat_id}_0_0",
             )
         ]]
     )
+    parts = split_telegram_text(note, limit=3900)
     for aid in ADMIN_IDS:
         try:
-            await bot.send_message(aid, note, reply_markup=kb, parse_mode="HTML")
+            await send_long_text_chunks(aid, parts, last_reply_markup=kb)
         except Exception:
             pass
 
@@ -867,7 +945,7 @@ async def on_business_message(message: types.Message):
 
     media_type, file_id = get_media_info(message)
     sender_label, recipient_label, peer_label = resolve_sender_and_recipient(message, owner_id)
-    chat_title = message.chat.title or message.chat.full_name or str(message.chat.id)
+    chat_title = message.chat.title or message.chat.full_name or ""
     text_content = message.text or message.caption or ""
     created_at_str = datetime.now().strftime("%d.%m.%Y %H:%M")
 
@@ -924,7 +1002,7 @@ async def on_business_message(message: types.Message):
         replied = message.reply_to_message
         r_type, r_file_id = get_media_info(replied)
         if r_file_id and is_ephemeral_message(replied):
-            r_sender = format_user_label(replied.from_user)
+            r_sender = clean_display_name(format_user_label(replied.from_user))
             caption = "🔥 <b>Перехвачено одноразовое </b>"
             footer = f"👤 <b>Отправитель:</b> {html.escape(r_sender)}"
             await send_media_via_bot(bot, owner_id, r_type, r_file_id, caption=caption, footer=footer)
@@ -1050,25 +1128,23 @@ async def cb_admin_owners(call: types.CallbackQuery):
     if not owners:
         await show_menu_screen(
             call,
-            "👥 <b>Подключённые бизнес-аккаунты</b>\n\nПока ни один пользователь не подключил бота.",
+            "👥 <b>Подключённые аккаунты</b>\n\nПока ни один пользователь не подключил бота.",
             reply_markup=admin_back_kb(),
         )
         await call.answer()
         return
 
-    lines = ["👥 <b>Подключённые бизнес-аккаунты</b>\n\nВыберите пользователя:"]
+    lines = ["👥 <b>Подключённые аккаунты</b>\n"]
     kb_rows: list[list[InlineKeyboardButton]] = []
     for owner_id, uname, fname, chats_cnt, unread_cnt in owners:
-        label = fname or str(owner_id)
-        if uname:
+        label = clean_display_name(fname) or (f"@{uname}" if uname else "Пользователь")
+        if uname and uname.lower() not in label.lower():
             label = f"{label} (@{uname})"
-        badge = f"🔴 {unread_cnt} новых" if unread_cnt > 0 else "0 новых"
-        lines.append(
-            f"• {html.escape(label)} [<code>{owner_id}</code>] — чатов: <b>{chats_cnt}</b> ({badge})"
-        )
+        badge = f" ({unread_cnt} новых)" if unread_cnt > 0 else ""
+        lines.append(f"• {html.escape(label)}{badge}")
         kb_rows.append([
             InlineKeyboardButton(
-                text=f"{label[:22]} | {badge}",
+                text=f"{label[:26]}{badge}",
                 callback_data=f"adm_u_{owner_id}",
             )
         ])
@@ -1087,32 +1163,29 @@ async def cb_admin_owner_chats(call: types.CallbackQuery):
     clear_admin_states(call.from_user.id)
     raw_id = call.data.replace("adm_u_", "", 1)
     if not raw_id.isdigit():
-        await call.answer("Некорректный ID.", show_alert=True)
+        await call.answer("Некорректные данные.", show_alert=True)
         return
     owner_id = int(raw_id)
 
     chats = get_owner_chats(owner_id)
-    lines = [f"💬 <b>Чаты пользователя</b> <code>{owner_id}</code>:\n"]
+    lines = ["💬 <b>Чаты</b>\n"]
     kb_rows: list[list[InlineKeyboardButton]] = []
 
     if not chats:
-        lines.append("Сохранённых чатов пока нет.")
+        lines.append("Сообщений пока нет.")
     else:
         for chat_id, chat_title, peer_label, unread_cnt, arch_cnt in chats:
-            display = peer_label or chat_title or str(chat_id)
-            lines.append(
-                f"• <b>{html.escape(display)}</b> [<code>{chat_id}</code>]\n"
-                f"   Новых: <b>{unread_cnt}</b> | В архиве: <b>{arch_cnt}</b>"
-            )
-            btn_badge = f"🔴 {unread_cnt} нов." if unread_cnt > 0 else f"📁 арх. {arch_cnt}"
+            display = clean_display_name(peer_label or chat_title) or "Чат"
+            lines.append(f"• <b>{html.escape(display)}</b> — новых: {unread_cnt}, архив: {arch_cnt}")
+            btn_badge = f" ({unread_cnt})" if unread_cnt > 0 else ""
             kb_rows.append([
                 InlineKeyboardButton(
-                    text=f"💬 {display[:20]} ({btn_badge})",
+                    text=f"💬 {display[:26]}{btn_badge}",
                     callback_data=f"adm_m_{owner_id}_{chat_id}_0_0",
                 )
             ])
 
-    kb_rows.append([InlineKeyboardButton(text="◀️ К списку пользователей", callback_data="admin_owners")])
+    kb_rows.append([InlineKeyboardButton(text="◀️ К списку аккаунтов", callback_data="admin_owners")])
     await show_menu_screen(call, "\n".join(lines), reply_markup=InlineKeyboardMarkup(inline_keyboard=kb_rows))
     await call.answer()
 
@@ -1139,7 +1212,7 @@ async def cb_admin_chat_messages(call: types.CallbackQuery):
         await call.answer("Некорректные числа.", show_alert=True)
         return
 
-    per_page = 6
+    per_page = 8
     rows, total = get_chat_messages_page(owner_id, chat_id, is_archived=is_archived, page=page, per_page=per_page)
     total_pages = max(1, (total + per_page - 1) // per_page)
     if page >= total_pages:
@@ -1157,36 +1230,29 @@ async def cb_admin_chat_messages(call: types.CallbackQuery):
     )
     archived_total = cursor.fetchone()[0]
 
-    section_title = "📁 АРХИВ СООБЩЕНИЙ" if is_archived == 1 else "🔴 НОВЫЕ СООБЩЕНИЯ"
-    lines = [
-        f"<b>{section_title}</b> (чат <code>{chat_id}</code>)\n"
-        f"Стр. <b>{page + 1}/{total_pages}</b> | Новых: <b>{unread_total}</b> | Архив: <b>{archived_total}</b>\n"
-    ]
+    section_title = "📁 Архив" if is_archived == 1 else "🔴 Новые сообщения"
+    lines = [f"<b>{section_title}</b>\n"]
 
     max_shown_id: int | None = None
     if not rows:
         if is_archived == 0:
-            lines.append("Новых непрочитанных сообщений нет. Все прочитанные находятся в разделе «📁 Архив».")
+            lines.append("Новых сообщений нет. Прочитанные находятся в разделе «Архив».")
         else:
-            lines.append("Архив этого чата пока пуст.")
+            lines.append("Архив пока пуст.")
     else:
-        for row_id, sender_lbl, rec_lbl, msg_text, m_type, created_at in rows:
+        for row_id, sender_lbl, _, msg_text, m_type, created_at in rows:
             max_shown_id = row_id
+            sender_clean = clean_display_name(sender_lbl)
             media_note = f" [{m_type}]" if m_type else ""
             body = html.escape(msg_text) if msg_text else "<i>[без текста]</i>"
             lines.append(
-                f"🕒 <code>{html.escape(created_at)}</code>{media_note}\n"
-                f"От: {html.escape(sender_lbl)} → Кому: {html.escape(rec_lbl)}\n"
+                f"🕒 {html.escape(created_at)} | <b>{html.escape(sender_clean)}</b>{media_note}\n"
                 f"{body}\n"
             )
 
     full_text = "\n".join(lines)
-    if len(full_text) > 3800:
-        full_text = full_text[:3800] + "\n..."
-
     kb_rows: list[list[InlineKeyboardButton]] = []
 
-    # Навигация по страницам (от первых к поздним)
     nav_row: list[InlineKeyboardButton] = []
     if page > 0:
         nav_row.append(
@@ -1205,13 +1271,12 @@ async def cb_admin_chat_messages(call: types.CallbackQuery):
     if nav_row:
         kb_rows.append(nav_row)
 
-    # Действия с непрочитанными (отправить просмотренные в архив)
     if is_archived == 0 and unread_total > 0:
         arch_row: list[InlineKeyboardButton] = []
         if max_shown_id is not None:
             arch_row.append(
                 InlineKeyboardButton(
-                    text="✅ Прочитано (стр. в архив)",
+                    text="✅ В архив (прочитано)",
                     callback_data=f"adm_ar_{owner_id}_{chat_id}_{max_shown_id}",
                 )
             )
@@ -1223,28 +1288,26 @@ async def cb_admin_chat_messages(call: types.CallbackQuery):
         )
         kb_rows.append(arch_row)
 
-    # Переключение между «Новые» и «Архив»
     if is_archived == 0:
         kb_rows.append([
             InlineKeyboardButton(
-                text=f"📁 Открыть архив ({archived_total})",
+                text=f"📁 Архив ({archived_total})",
                 callback_data=f"adm_m_{owner_id}_{chat_id}_1_0",
             )
         ])
     else:
         kb_rows.append([
             InlineKeyboardButton(
-                text=f"🔴 К новым сообщениям ({unread_total})",
+                text=f"🔴 Новые ({unread_total})",
                 callback_data=f"adm_m_{owner_id}_{chat_id}_0_0",
             )
         ])
 
-    # Поиск и экспорт чата
     kb_rows.append([
         InlineKeyboardButton(text="🔍 Поиск", callback_data=f"adm_sr_{owner_id}_{chat_id}"),
         InlineKeyboardButton(text="📄 Экспорт .txt", callback_data=f"adm_ex_{owner_id}_{chat_id}"),
     ])
-    kb_rows.append([InlineKeyboardButton(text="◀️ К чатам пользователя", callback_data=f"adm_u_{owner_id}")])
+    kb_rows.append([InlineKeyboardButton(text="◀️ К чатам", callback_data=f"adm_u_{owner_id}")])
 
     await show_menu_screen(call, full_text, reply_markup=InlineKeyboardMarkup(inline_keyboard=kb_rows))
     await call.answer()
@@ -1271,9 +1334,8 @@ async def cb_admin_archive_messages(call: types.CallbackQuery):
         return
 
     moved = archive_chat_messages(owner_id, chat_id, max_id=max_id_val if max_id_val > 0 else None)
-    await call.answer(f"В архив перенесено: {moved}")
+    await call.answer(f"В архив: {moved}")
 
-    # Обновляем экран «Новые сообщения» с первой оставшейся страницы
     call.data = f"adm_m_{owner_id}_{chat_id}_0_0"
     await cb_admin_chat_messages(call)
 
@@ -1305,8 +1367,7 @@ async def cb_admin_chat_search_prompt(call: types.CallbackQuery):
     )
     await show_menu_screen(
         call,
-        f"🔍 <b>Поиск по переписке чата</b> <code>{chat_id}</code>\n\n"
-        "Отправьте следующим сообщением слово или фразу для поиска:",
+        "🔍 <b>Поиск по переписке</b>\n\nОтправьте слово или фразу:",
         reply_markup=kb,
     )
     await call.answer()
@@ -1322,33 +1383,29 @@ async def handle_admin_chat_search(message: types.Message):
     owner_id, chat_id = waiting_for_chat_search.pop(admin_id)
     query_text = (message.text or "").strip()
     if not query_text:
-        await message.answer("⚠️ Введите текстовый запрос для поиска.")
+        await message.answer("⚠️ Введите текст для поиска.")
         return
 
-    matches = search_chat_messages(owner_id, chat_id, query_text, limit=15)
-    lines = [f"🔍 <b>Результаты поиска</b> «{html.escape(query_text)}» в чате <code>{chat_id}</code>:\n"]
+    matches = search_chat_messages(owner_id, chat_id, query_text, limit=30)
+    lines = [f"🔍 <b>Поиск:</b> {html.escape(query_text)}\n"]
     if not matches:
         lines.append("Совпадений не найдено.")
     else:
-        for sender_lbl, rec_lbl, msg_text, m_type, created_at, is_arch in matches:
-            tag = "📁 архив" if is_arch else "🔴 новое"
+        for sender_lbl, _, msg_text, m_type, created_at, is_arch in matches:
+            sender_clean = clean_display_name(sender_lbl)
+            place = "архив" if is_arch else "новое"
             media_note = f" [{m_type}]" if m_type else ""
             lines.append(
-                f"🕒 <code>{html.escape(created_at)}</code> ({tag}){media_note}\n"
-                f"От: {html.escape(sender_lbl)} → Кому: {html.escape(rec_lbl)}\n"
+                f"🕒 {html.escape(created_at)} | <b>{html.escape(sender_clean)}</b> ({place}){media_note}\n"
                 f"{html.escape(msg_text)}\n"
             )
-
-    out_text = "\n".join(lines)
-    if len(out_text) > 3800:
-        out_text = out_text[:3800] + "\n..."
 
     kb = InlineKeyboardMarkup(
         inline_keyboard=[[
             InlineKeyboardButton(text="◀️ Вернуться в чат", callback_data=f"adm_m_{owner_id}_{chat_id}_0_0")
         ]]
     )
-    await message.answer(out_text, reply_markup=kb, parse_mode="HTML")
+    await send_long_text_chunks(message.chat.id, split_telegram_text("\n".join(lines), limit=3900), last_reply_markup=kb)
 
 
 @dp.callback_query(F.data.startswith("adm_ex_"))
@@ -1370,12 +1427,11 @@ async def cb_admin_export_chat(call: types.CallbackQuery):
         return
 
     txt_data = export_chat_history_txt(owner_id, chat_id).encode("utf-8")
-    doc = BufferedInputFile(txt_data, filename=f"chat_{owner_id}_{chat_id}.txt")
+    doc = BufferedInputFile(txt_data, filename="chat_history.txt")
     await bot.send_document(
         call.from_user.id,
         doc,
-        caption=f"📄 Полная история чата <code>{chat_id}</code> (владелец <code>{owner_id}</code>)",
-        parse_mode="HTML",
+        caption="📄 История переписки",
     )
     await call.answer("Файл отправлен")
 
@@ -1388,8 +1444,8 @@ def format_admin_stats_text() -> str:
         f"👤 Всего пользователей: <b>{s['total_users']}</b>\n"
         f"✅ Активных подписок: <b>{s['active_subs']}</b>\n"
         f"🎁 Использовали триал: <b>{s['trial_users']}</b>\n"
-        f"💼 Владельцев с бизнес-подключением: <b>{s['connected_owners']}</b> (подключений: <b>{s['total_connections']}</b>)\n"
-        f"🔴 Непрочитанных сообщений в чатах: <b>{s['unread_chat_msgs']}</b>\n"
+        f"💼 Владельцев с бизнес-подключением: <b>{s['connected_owners']}</b>\n"
+        f"🔴 Новых сообщений в чатах: <b>{s['unread_chat_msgs']}</b>\n"
         f"🗂 Сообщений в базе логов: <b>{s['saved_messages']}</b>\n"
         f"👥 Всего рефералов: <b>{s['total_referrals']}</b>\n"
         f"⭐️ Начислено партнёрских звёзд: <b>{s['total_partner_stars']} ⭐️</b>"
@@ -1564,291 +1620,4 @@ async def handle_gift_subscription(message: types.Message):
         return
 
     parts = (message.text or "").strip().split()
-    if len(parts) != 2 or not parts[1].isdigit() or int(parts[1]) <= 0:
-        await message.answer(
-            "⚠️ Формат неверный. Отправьте ник и количество дней через пробел, например:\n"
-            "<code>@username 14</code>",
-            parse_mode="HTML",
-        )
-        return
-
-    raw_nick, days_str = parts
-    days = int(days_str)
-    target = find_user_by_username(raw_nick)
-    if not target:
-        await message.answer(
-            f"⚠️ Пользователь <code>{raw_nick}</code> не найден в базе бота. "
-            "Пусть он сначала запустит бота командой /start.",
-            parse_mode="HTML",
-        )
-        return
-
-    waiting_for_gift.discard(admin_id)
-    target_user_id, target_username, target_name = target
-    new_expires = extend_subscription(target_user_id, days)
-
-    nick_label = f"@{target_username}" if target_username else (target_name or str(target_user_id))
-    await message.answer(
-        f"🎁 Подписка подарена пользователю <b>{nick_label}</b> на <b>{days} дн.</b>\n"
-        f"⏳ Новая дата окончания: <b>{new_expires.strftime('%d.%m.%Y %H:%M')}</b>",
-        reply_markup=admin_panel_kb(),
-        parse_mode="HTML",
-    )
-
-    try:
-        await bot.send_message(
-            target_user_id,
-            f"🎁 <b>Вам подарена подписка на {days} дн.!</b>\n"
-            f"⏳ Подписка активна до: <b>{new_expires.strftime('%d.%m.%Y %H:%M')}</b>",
-            reply_markup=main_menu_kb(target_user_id),
-            parse_mode="HTML",
-        )
-    except Exception as e:
-        logging.warning(f"Не удалось уведомить пользователя {target_user_id} о подарке: {e}")
-
-
-@dp.message(lambda msg: msg.from_user and msg.from_user.id in waiting_for_broadcast)
-async def handle_broadcast_message(message: types.Message):
-    admin_id = message.from_user.id
-    if not is_admin(admin_id):
-        waiting_for_broadcast.discard(admin_id)
-        return
-
-    waiting_for_broadcast.discard(admin_id)
-    user_ids = get_all_user_ids()
-    status_msg = await message.answer(
-        f"⏳ Начинаю рассылку по <b>{len(user_ids)}</b> пользователям...",
-        parse_mode="HTML",
-    )
-
-    sent_count = 0
-    failed_count = 0
-
-    for uid in user_ids:
-        try:
-            await bot.copy_message(
-                chat_id=uid,
-                from_chat_id=message.chat.id,
-                message_id=message.message_id,
-            )
-            sent_count += 1
-        except Exception:
-            failed_count += 1
-        await asyncio.sleep(0.05)
-
-    await status_msg.edit_text(
-        f"✅ <b>Рассылка завершена!</b>\n\n"
-        f"• Доставлено: <b>{sent_count}</b>\n"
-        f"• Не доставлено (блок/ошибка): <b>{failed_count}</b>",
-        reply_markup=admin_back_kb(),
-        parse_mode="HTML",
-    )
-
-
-# --- ОБРАБОТЧИКИ МЕНЮ, ОПЛАТЫ STARS И ПАРТНЁРКИ ---
-@dp.message(CommandStart())
-async def cmd_start(message: types.Message, command: CommandObject):
-    user_id = message.from_user.id
-    register_user(message.from_user)
-    clear_admin_states(user_id)
-
-    if command.args and command.args.startswith("ref_"):
-        try:
-            referrer_id = int(command.args.replace("ref_", "", 1))
-            register_referral(user_id, referrer_id)
-        except ValueError:
-            pass
-
-    kb = main_menu_kb(user_id)
-    if WELCOME_PHOTO_PATH and os.path.isfile(WELCOME_PHOTO_PATH):
-        sent_msg = await message.answer_photo(
-            photo=FSInputFile(WELCOME_PHOTO_PATH),
-            caption=start_menu_text(),
-            reply_markup=kb,
-            parse_mode="HTML",
-        )
-    else:
-        sent_msg = await message.answer(
-            start_menu_text(),
-            reply_markup=kb,
-            parse_mode="HTML",
-        )
-
-    try:
-        await bot.pin_chat_message(
-            chat_id=message.chat.id,
-            message_id=sent_msg.message_id,
-            disable_notification=True,
-        )
-    except Exception as e:
-        logging.warning(f"Не удалось закрепить стартовое сообщение у {user_id}: {e}")
-
-
-@dp.callback_query(F.data == "back_main")
-async def cb_back_main(call: types.CallbackQuery):
-    clear_admin_states(call.from_user.id)
-    await show_menu_screen(
-        call,
-        start_menu_text(),
-        reply_markup=main_menu_kb(call.from_user.id),
-    )
-    await call.answer()
-
-
-@dp.callback_query(F.data == "delete_msg")
-async def cb_delete_msg(call: types.CallbackQuery):
-    if call.message:
-        try:
-            await call.message.delete()
-        except Exception as e:
-            logging.warning(f"Не удалось удалить сообщение: {e}")
-    await call.answer()
-
-
-@dp.callback_query(F.data == "earn_stars")
-async def cb_earn_stars(call: types.CallbackQuery):
-    bot_tag = f"@{bot_username}" if bot_username else "@Veylt_bot"
-    text = (
-        f"нажмите на название бота — <code>{bot_tag}</code>\n"
-        "партнерская программа\n"
-        "участвовать\n"
-        f"за каждого пользователя купивший подписку получите {PARTNER_SHARE_PERCENT}% звезд от стоимости покупки"
-    )
-    await call.message.answer(text, reply_markup=delete_back_kb(), parse_mode="HTML")
-    await call.answer()
-
-
-@dp.callback_query(F.data == "guide")
-async def cb_guide(call: types.CallbackQuery):
-    text = (
-        "📖 <b>Инструкция:</b>\n\n"
-        "1. Активируйте пробный период или оплатите подписку в Telegram Stars ⭐️.\n"
-        "2. Скопируйте название бота @Veylt_bot\n"
-        "3. Зайдите в профиль-изменить-автоматизация чатов-в поле встваьте название бота и нажмите добавить"
-    )
-    await show_menu_screen(call, text, reply_markup=back_kb())
-    await call.answer()
-
-
-@dp.callback_query(F.data == "activate_trial")
-async def cb_activate_trial(call: types.CallbackQuery):
-    user_id = call.from_user.id
-    _, trial_used = get_subscription_info(user_id)
-    if trial_used:
-        await call.answer("Пробный период уже был использован.", show_alert=True)
-        return
-
-    new_exp = extend_subscription(user_id, TRIAL_DAYS, mark_trial=True)
-    await show_menu_screen(
-        call,
-        f"✅ <b>Пробный период на {TRIAL_DAYS} дня активирован!</b>\n"
-        f"⏳ Активен до: <b>{new_exp.strftime('%d.%m.%Y %H:%M')}</b>",
-        reply_markup=main_menu_kb(user_id),
-    )
-    await call.answer()
-
-
-@dp.callback_query(F.data == "my_sub")
-async def cb_my_sub(call: types.CallbackQuery):
-    user_id = call.from_user.id
-    expires_at, _ = get_subscription_info(user_id)
-    if expires_at and expires_at > datetime.now():
-        status_text = (
-            f"✅ <b>Подписка активна</b>\n"
-            f"⏳ Действует до: <b>{expires_at.strftime('%d.%m.%Y %H:%M')}</b>"
-        )
-    else:
-        status_text = "❌ <b>Подписка не активна</b>"
-    await show_menu_screen(call, status_text, reply_markup=back_kb())
-    await call.answer()
-
-
-@dp.callback_query(F.data == "tariffs")
-async def cb_tariffs(call: types.CallbackQuery):
-    tariffs = get_tariffs()
-    text = (
-        "⭐️ <b>Выберите тариф (оплата в Telegram Stars):</b>\n\n"
-        "В подписку входит доступ к функциям отслеживания удалённых/изменённых сообщений "
-        "и перехвата медиа в подключённом бизнес-аккаунте.\n"
-        f"• 7 дней — <b>{tariffs['7']['price_stars']} ⭐️</b>\n"
-        f"• 30 дней — <b>{tariffs['30']['price_stars']} ⭐️</b>\n"
-        f"• 90 дней — <b>{tariffs['90']['price_stars']} ⭐️</b>"
-    )
-    await show_menu_screen(call, text, reply_markup=tariffs_kb())
-    await call.answer()
-
-
-@dp.callback_query(F.data.startswith("buy_"))
-async def cb_buy_tariff(call: types.CallbackQuery):
-    tariff_key = call.data.replace("buy_", "", 1)
-    tariffs = get_tariffs()
-    tariff = tariffs.get(tariff_key)
-    if not tariff:
-        await call.answer("Тариф не найден.", show_alert=True)
-        return
-
-    price_stars = int(tariff["price_stars"])
-    await bot.send_invoice(
-        chat_id=call.from_user.id,
-        title=f"Подписка «{tariff['title']}»",
-        description=f"Доступ к функциям @Veylt_bot на {tariff['days']} дн.",
-        payload=f"tariff:{tariff_key}",
-        provider_token="",
-        currency="XTR",
-        prices=[LabeledPrice(label=tariff["title"], amount=price_stars)],
-    )
-    await call.answer()
-
-
-@dp.pre_checkout_query()
-async def on_pre_checkout(pre_checkout_query: PreCheckoutQuery):
-    await pre_checkout_query.answer(ok=True)
-
-
-@dp.message(F.successful_payment)
-async def on_successful_payment(message: types.Message):
-    sp = message.successful_payment
-    if not sp or not message.from_user:
-        return
-
-    payload = sp.invoice_payload or ""
-    if not payload.startswith("tariff:"):
-        return
-
-    tariff_key = payload.replace("tariff:", "", 1)
-    tariff = get_tariffs().get(tariff_key)
-    if not tariff:
-        return
-
-    user_id = message.from_user.id
-    new_expires = extend_subscription(user_id, tariff["days"])
-    await process_partner_reward(user_id, int(sp.total_amount))
-
-    await message.answer(
-        f"✅ <b>Оплата в Stars прошла! Подписка оформлена и выдана.</b>\n"
-        f"• Тариф: <b>{tariff['title']}</b> ({sp.total_amount} ⭐️)\n"
-        f"• Действует до: <b>{new_expires.strftime('%d.%m.%Y %H:%M')}</b>",
-        reply_markup=main_menu_kb(user_id),
-        parse_mode="HTML",
-    )
-
-
-# --- ЗАПУСК НА СЕРВЕРЕ ---
-async def main():
-    global bot_username
-    me = await bot.get_me()
-    bot_username = me.username or ""
-
-    while True:
-        try:
-            await bot.delete_webhook(drop_pending_updates=True)
-            await dp.start_polling(bot)
-        except asyncio.CancelledError:
-            break
-        except Exception as e:
-            logging.error(f"Сбой бота, перезапуск через 5 сек: {e}")
-            await asyncio.sleep(5)
-
-
-if __name__ == "__main__":
-    asyncio.run(main())
+    if len(parts) != 2 or not parts[1].isdigit() or int(parts[1
