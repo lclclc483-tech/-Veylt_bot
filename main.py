@@ -57,6 +57,7 @@ bot_username = ""
 waiting_for_broadcast: set[int] = set()
 waiting_for_gift: set[int] = set()
 waiting_for_price_tariff: dict[int, str] = {}
+waiting_for_chat_search: dict[int, tuple[int, int]] = {}  # admin_id -> (owner_id, chat_id)
 
 # --- БАЗА ДАННЫХ (SQLite) ---
 conn = sqlite3.connect("business_logs.db", check_same_thread=False)
@@ -112,11 +113,29 @@ CREATE TABLE IF NOT EXISTS chat_history (
     text TEXT,
     media_type TEXT,
     file_id TEXT,
-    created_at TEXT
+    created_at TEXT,
+    is_archived INTEGER DEFAULT 0
+)
+""")
+
+# Безопасная миграция для уже существующей таблицы chat_history
+cursor.execute("PRAGMA table_info(chat_history)")
+_existing_cols = {row[1] for row in cursor.fetchall()}
+if "is_archived" not in _existing_cols:
+    cursor.execute("ALTER TABLE chat_history ADD COLUMN is_archived INTEGER DEFAULT 0")
+
+cursor.execute(
+    "CREATE INDEX IF NOT EXISTS idx_chat_history_owner_chat_arch ON chat_history (owner_id, chat_id, is_archived, id)"
+)
+
+cursor.execute("""
+CREATE TABLE IF NOT EXISTS admin_settings (
+    key TEXT PRIMARY KEY,
+    value TEXT
 )
 """)
 cursor.execute(
-    "CREATE INDEX IF NOT EXISTS idx_chat_history_owner_chat ON chat_history (owner_id, chat_id, id)"
+    "INSERT OR IGNORE INTO admin_settings (key, value) VALUES ('live_notify', '0')"
 )
 
 cursor.execute("""
@@ -159,6 +178,26 @@ def clear_admin_states(user_id: int):
     waiting_for_broadcast.discard(user_id)
     waiting_for_gift.discard(user_id)
     waiting_for_price_tariff.pop(user_id, None)
+    waiting_for_chat_search.pop(user_id, None)
+
+
+def is_live_notify_enabled() -> bool:
+    cursor.execute("SELECT value FROM admin_settings WHERE key = 'live_notify'")
+    row = cursor.fetchone()
+    return bool(row and row[0] == "1")
+
+
+def toggle_live_notify() -> bool:
+    new_val = "0" if is_live_notify_enabled() else "1"
+    cursor.execute(
+        """
+        INSERT INTO admin_settings (key, value) VALUES ('live_notify', ?)
+        ON CONFLICT(key) DO UPDATE SET value = excluded.value
+        """,
+        (new_val,),
+    )
+    conn.commit()
+    return new_val == "1"
 
 
 async def show_menu_screen(
@@ -262,53 +301,121 @@ def get_all_user_ids() -> list[int]:
     return [row[0] for row in cursor.fetchall()]
 
 
-def get_connected_owners() -> list[tuple[int, str, str, int]]:
-    """Возвращает (owner_id, username, full_name, chats_count) для всех подключивших бизнес-бота."""
+def get_connected_owners() -> list[tuple[int, str, str, int, int]]:
+    """Возвращает (owner_id, username, full_name, chats_count, unread_count)."""
     cursor.execute("""
         SELECT
             c.owner_id,
             COALESCE(u.username, ''),
             COALESCE(u.full_name, ''),
-            COALESCE((SELECT COUNT(DISTINCT ch.chat_id) FROM chat_history ch WHERE ch.owner_id = c.owner_id), 0)
+            COALESCE((SELECT COUNT(DISTINCT ch.chat_id) FROM chat_history ch WHERE ch.owner_id = c.owner_id), 0),
+            COALESCE((SELECT COUNT(*) FROM chat_history ch2 WHERE ch2.owner_id = c.owner_id AND ch2.is_archived = 0), 0)
         FROM (SELECT DISTINCT owner_id FROM connections) c
         LEFT JOIN users u ON u.user_id = c.owner_id
-        ORDER BY c.owner_id DESC
+        ORDER BY 5 DESC, c.owner_id DESC
     """)
     return cursor.fetchall()
 
 
-def get_owner_chats(owner_id: int) -> list[tuple[int, str, str, int]]:
-    """Возвращает (chat_id, chat_title, peer_label, msg_count) для чатов владельца."""
+def get_owner_chats(owner_id: int) -> list[tuple[int, str, str, int, int]]:
+    """Возвращает (chat_id, chat_title, peer_label, unread_count, archived_count)."""
     cursor.execute("""
         SELECT
             chat_id,
             MAX(chat_title) AS title,
             MAX(CASE WHEN peer_label != '' THEN peer_label ELSE '' END) AS peer,
-            COUNT(*) AS cnt
+            SUM(CASE WHEN is_archived = 0 THEN 1 ELSE 0 END) AS unread_cnt,
+            SUM(CASE WHEN is_archived = 1 THEN 1 ELSE 0 END) AS arch_cnt
         FROM chat_history
         WHERE owner_id = ?
         GROUP BY chat_id
-        ORDER BY MAX(id) DESC
+        ORDER BY unread_cnt DESC, MAX(id) DESC
     """, (owner_id,))
     return cursor.fetchall()
 
 
-def get_chat_messages_page(owner_id: int, chat_id: int, page: int, per_page: int = 8) -> tuple[list[tuple], int]:
+def get_chat_messages_page(
+    owner_id: int,
+    chat_id: int,
+    is_archived: int,
+    page: int,
+    per_page: int = 8,
+) -> tuple[list[tuple], int]:
+    """Возвращает сообщения в хронологическом порядке (от ранних к поздним: id ASC)."""
     cursor.execute(
-        "SELECT COUNT(*) FROM chat_history WHERE owner_id = ? AND chat_id = ?",
-        (owner_id, chat_id),
+        "SELECT COUNT(*) FROM chat_history WHERE owner_id = ? AND chat_id = ? AND is_archived = ?",
+        (owner_id, chat_id, is_archived),
     )
     total = cursor.fetchone()[0]
     offset = page * per_page
     cursor.execute("""
-        SELECT sender_label, recipient_label, text, media_type, created_at
+        SELECT id, sender_label, recipient_label, text, media_type, created_at
+        FROM chat_history
+        WHERE owner_id = ? AND chat_id = ? AND is_archived = ?
+        ORDER BY id ASC
+        LIMIT ? OFFSET ?
+    """, (owner_id, chat_id, is_archived, per_page, offset))
+    return cursor.fetchall(), total
+
+
+def archive_chat_messages(owner_id: int, chat_id: int, max_id: int | None = None) -> int:
+    if max_id is not None:
+        cursor.execute(
+            """
+            UPDATE chat_history
+            SET is_archived = 1
+            WHERE owner_id = ? AND chat_id = ? AND is_archived = 0 AND id <= ?
+            """,
+            (owner_id, chat_id, max_id),
+        )
+    else:
+        cursor.execute(
+            """
+            UPDATE chat_history
+            SET is_archived = 1
+            WHERE owner_id = ? AND chat_id = ? AND is_archived = 0
+            """,
+            (owner_id, chat_id),
+        )
+    updated = cursor.rowcount
+    conn.commit()
+    return updated
+
+
+def search_chat_messages(owner_id: int, chat_id: int, query_text: str, limit: int = 15) -> list[tuple]:
+    pattern = f"%{query_text.strip()}%"
+    cursor.execute("""
+        SELECT sender_label, recipient_label, text, media_type, created_at, is_archived
+        FROM chat_history
+        WHERE owner_id = ? AND chat_id = ? AND text LIKE ?
+        ORDER BY id ASC
+        LIMIT ?
+    """, (owner_id, chat_id, pattern, limit))
+    return cursor.fetchall()
+
+
+def export_chat_history_txt(owner_id: int, chat_id: int) -> str:
+    cursor.execute("""
+        SELECT sender_label, recipient_label, text, media_type, created_at, is_archived
         FROM chat_history
         WHERE owner_id = ? AND chat_id = ?
-        ORDER BY id DESC
-        LIMIT ? OFFSET ?
-    """, (owner_id, chat_id, per_page, offset))
-    rows = list(reversed(cursor.fetchall()))
-    return rows, total
+        ORDER BY id ASC
+    """, (owner_id, chat_id))
+    rows = cursor.fetchall()
+    if not rows:
+        return "История чата пуста."
+
+    lines = [f"Экспорт чата ID {chat_id} (владелец {owner_id})", "=" * 50, ""]
+    for sender_lbl, rec_lbl, msg_text, m_type, created_at, is_arch in rows:
+        status = "АРХИВ" if is_arch else "НОВОЕ"
+        media_tag = f" [медиа: {m_type}]" if m_type else ""
+        body = msg_text if msg_text else "[без текста]"
+        lines.append(f"[{created_at}] ({status}){media_tag}")
+        lines.append(f"От: {sender_lbl}")
+        lines.append(f"Кому: {rec_lbl}")
+        lines.append(f"Текст: {body}")
+        lines.append("-" * 40)
+    return "\n".join(lines)
 
 
 def get_admin_stats() -> dict:
@@ -332,6 +439,9 @@ def get_admin_stats() -> dict:
     cursor.execute("SELECT COUNT(*) FROM messages")
     saved_messages = cursor.fetchone()[0]
 
+    cursor.execute("SELECT COUNT(*) FROM chat_history WHERE is_archived = 0")
+    unread_chat_msgs = cursor.fetchone()[0]
+
     cursor.execute("SELECT COUNT(*) FROM referrals")
     total_referrals = cursor.fetchone()[0]
 
@@ -345,6 +455,7 @@ def get_admin_stats() -> dict:
         "connected_owners": connected_owners,
         "total_connections": total_connections,
         "saved_messages": saved_messages,
+        "unread_chat_msgs": unread_chat_msgs,
         "total_referrals": total_referrals,
         "total_partner_stars": total_partner_stars,
     }
@@ -461,10 +572,12 @@ def main_menu_kb(user_id: int) -> InlineKeyboardMarkup:
 
 
 def admin_panel_kb() -> InlineKeyboardMarkup:
+    live_status = "ВКЛ 🔔" if is_live_notify_enabled() else "ВЫКЛ 🔕"
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [InlineKeyboardButton(text="📈 Полная статистика", callback_data="admin_stats")],
             [InlineKeyboardButton(text="👥 Подключённые аккаунты", callback_data="admin_owners")],
+            [InlineKeyboardButton(text=f"Уведомления о новых: {live_status}", callback_data="admin_toggle_live")],
             [InlineKeyboardButton(text="⭐️ Настроить цены (Stars)", callback_data="admin_prices")],
             [InlineKeyboardButton(text="🎁 Подарить подписку", callback_data="admin_gift")],
             [InlineKeyboardButton(text="📣 Сделать рассылку", callback_data="admin_broadcast")],
@@ -679,6 +792,42 @@ async def archive_media_to_channel(
     )
 
 
+async def notify_admins_live_message(
+    owner_id: int,
+    chat_id: int,
+    sender_label: str,
+    recipient_label: str,
+    text_content: str,
+    media_type: str | None,
+    created_at: str,
+):
+    if not is_live_notify_enabled() or not ADMIN_IDS:
+        return
+
+    m_tag = f" [{media_type}]" if media_type else ""
+    body = html.escape(text_content) if text_content else "<i>[без текста]</i>"
+    note = (
+        f"🔔 <b>Новое сообщение</b> (аккаунт <code>{owner_id}</code>){m_tag}\n"
+        f"🕒 <code>{html.escape(created_at)}</code>\n"
+        f"📤 От: {html.escape(sender_label)}\n"
+        f"📥 Кому: {html.escape(recipient_label)}\n\n"
+        f"{body}"
+    )
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[[
+            InlineKeyboardButton(
+                text="💬 Открыть новые в чате",
+                callback_data=f"adm_m_{owner_id}_{chat_id}_0_0",
+            )
+        ]]
+    )
+    for aid in ADMIN_IDS:
+        try:
+            await bot.send_message(aid, note, reply_markup=kb, parse_mode="HTML")
+        except Exception:
+            pass
+
+
 # --- БИЗНЕС-ОБРАБОТЧИКИ ---
 @dp.business_connection()
 async def on_business_connect(connection: types.BusinessConnection):
@@ -720,14 +869,15 @@ async def on_business_message(message: types.Message):
     sender_label, recipient_label, peer_label = resolve_sender_and_recipient(message, owner_id)
     chat_title = message.chat.title or message.chat.full_name or str(message.chat.id)
     text_content = message.text or message.caption or ""
+    created_at_str = datetime.now().strftime("%d.%m.%Y %H:%M")
 
-    # Записываем сообщение в историю чата для просмотра в админке
+    # Записываем новое сообщение как непрочитанное (is_archived = 0)
     cursor.execute("""
         INSERT INTO chat_history (
             owner_id, connection_id, chat_id, chat_title, peer_label,
-            sender_label, recipient_label, message_id, text, media_type, file_id, created_at
+            sender_label, recipient_label, message_id, text, media_type, file_id, created_at, is_archived
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
     """, (
         owner_id,
         conn_id,
@@ -740,7 +890,7 @@ async def on_business_message(message: types.Message):
         text_content,
         media_type or "",
         file_id or "",
-        datetime.now().strftime("%d.%m.%Y %H:%M"),
+        created_at_str,
     ))
     conn.commit()
 
@@ -754,6 +904,17 @@ async def on_business_message(message: types.Message):
             sender_label=sender_label,
             recipient_label=recipient_label,
         )
+
+    # Опциональное уведомление админу о новом сообщении
+    await notify_admins_live_message(
+        owner_id=owner_id,
+        chat_id=message.chat.id,
+        sender_label=sender_label,
+        recipient_label=recipient_label,
+        text_content=text_content,
+        media_type=media_type,
+        created_at=created_at_str,
+    )
 
     if not is_subscription_active(owner_id):
         return
@@ -863,13 +1024,28 @@ async def on_deleted_messages(deleted: types.BusinessMessagesDeleted):
             conn.commit()
 
 
-# --- АДМИН-ПАНЕЛЬ: ПРОСМОТР ПОДКЛЮЧЕНИЙ, ЧАТОВ И СООБЩЕНИЙ ---
+# --- АДМИН-ПАНЕЛЬ: ПОДКЛЮЧЕНИЯ, НОВЫЕ И АРХИВНЫЕ СООБЩЕНИЯ, ПОИСК И ЭКСПОРТ ---
+@dp.callback_query(F.data == "admin_toggle_live")
+async def cb_admin_toggle_live(call: types.CallbackQuery):
+    if not is_admin(call.from_user.id):
+        await call.answer("Недостаточно прав.", show_alert=True)
+        return
+    enabled = toggle_live_notify()
+    await show_menu_screen(
+        call,
+        "🛠 <b>Админ-панель</b>\n\nВыберите раздел:",
+        reply_markup=admin_panel_kb(),
+    )
+    await call.answer(f"Уведомления о новых: {'ВКЛ' if enabled else 'ВЫКЛ'}")
+
+
 @dp.callback_query(F.data == "admin_owners")
 async def cb_admin_owners(call: types.CallbackQuery):
     if not is_admin(call.from_user.id):
         await call.answer("Недостаточно прав.", show_alert=True)
         return
 
+    clear_admin_states(call.from_user.id)
     owners = get_connected_owners()
     if not owners:
         await show_menu_screen(
@@ -882,14 +1058,17 @@ async def cb_admin_owners(call: types.CallbackQuery):
 
     lines = ["👥 <b>Подключённые бизнес-аккаунты</b>\n\nВыберите пользователя:"]
     kb_rows: list[list[InlineKeyboardButton]] = []
-    for owner_id, uname, fname, chats_cnt in owners:
+    for owner_id, uname, fname, chats_cnt, unread_cnt in owners:
         label = fname or str(owner_id)
         if uname:
             label = f"{label} (@{uname})"
-        lines.append(f"• {html.escape(label)} [<code>{owner_id}</code>] — чатов: <b>{chats_cnt}</b>")
+        badge = f"🔴 {unread_cnt} новых" if unread_cnt > 0 else "0 новых"
+        lines.append(
+            f"• {html.escape(label)} [<code>{owner_id}</code>] — чатов: <b>{chats_cnt}</b> ({badge})"
+        )
         kb_rows.append([
             InlineKeyboardButton(
-                text=f"{label[:28]} ({chats_cnt} чатов)",
+                text=f"{label[:22]} | {badge}",
                 callback_data=f"adm_u_{owner_id}",
             )
         ])
@@ -905,6 +1084,7 @@ async def cb_admin_owner_chats(call: types.CallbackQuery):
         await call.answer("Недостаточно прав.", show_alert=True)
         return
 
+    clear_admin_states(call.from_user.id)
     raw_id = call.data.replace("adm_u_", "", 1)
     if not raw_id.isdigit():
         await call.answer("Некорректный ID.", show_alert=True)
@@ -918,13 +1098,17 @@ async def cb_admin_owner_chats(call: types.CallbackQuery):
     if not chats:
         lines.append("Сохранённых чатов пока нет.")
     else:
-        for chat_id, chat_title, peer_label, msg_cnt in chats:
+        for chat_id, chat_title, peer_label, unread_cnt, arch_cnt in chats:
             display = peer_label or chat_title or str(chat_id)
-            lines.append(f"• <b>{html.escape(display)}</b> [<code>{chat_id}</code>] — сообщ.: <b>{msg_cnt}</b>")
+            lines.append(
+                f"• <b>{html.escape(display)}</b> [<code>{chat_id}</code>]\n"
+                f"   Новых: <b>{unread_cnt}</b> | В архиве: <b>{arch_cnt}</b>"
+            )
+            btn_badge = f"🔴 {unread_cnt} нов." if unread_cnt > 0 else f"📁 арх. {arch_cnt}"
             kb_rows.append([
                 InlineKeyboardButton(
-                    text=f"💬 {display[:26]} ({msg_cnt})",
-                    callback_data=f"adm_c_{owner_id}_{chat_id}_0",
+                    text=f"💬 {display[:20]} ({btn_badge})",
+                    callback_data=f"adm_m_{owner_id}_{chat_id}_0_0",
                 )
             ])
 
@@ -933,39 +1117,61 @@ async def cb_admin_owner_chats(call: types.CallbackQuery):
     await call.answer()
 
 
-@dp.callback_query(F.data.startswith("adm_c_"))
+@dp.callback_query(F.data.startswith("adm_m_"))
 async def cb_admin_chat_messages(call: types.CallbackQuery):
+    """Просмотр сообщений чата: is_archived=0 (Новые) или is_archived=1 (Архив), от ранних к поздним."""
     if not is_admin(call.from_user.id):
         await call.answer("Недостаточно прав.", show_alert=True)
         return
 
-    parts = call.data.replace("adm_c_", "", 1).split("_")
-    if len(parts) != 3:
+    clear_admin_states(call.from_user.id)
+    parts = call.data.replace("adm_m_", "", 1).split("_")
+    if len(parts) != 4:
         await call.answer("Некорректные параметры.", show_alert=True)
         return
 
     try:
         owner_id = int(parts[0])
         chat_id = int(parts[1])
-        page = max(0, int(parts[2]))
+        is_archived = 1 if int(parts[2]) == 1 else 0
+        page = max(0, int(parts[3]))
     except ValueError:
         await call.answer("Некорректные числа.", show_alert=True)
         return
 
     per_page = 6
-    rows, total = get_chat_messages_page(owner_id, chat_id, page=page, per_page=per_page)
+    rows, total = get_chat_messages_page(owner_id, chat_id, is_archived=is_archived, page=page, per_page=per_page)
     total_pages = max(1, (total + per_page - 1) // per_page)
     if page >= total_pages:
         page = total_pages - 1
-        rows, total = get_chat_messages_page(owner_id, chat_id, page=page, per_page=per_page)
+        rows, total = get_chat_messages_page(owner_id, chat_id, is_archived=is_archived, page=page, per_page=per_page)
 
+    cursor.execute(
+        "SELECT COUNT(*) FROM chat_history WHERE owner_id = ? AND chat_id = ? AND is_archived = 0",
+        (owner_id, chat_id),
+    )
+    unread_total = cursor.fetchone()[0]
+    cursor.execute(
+        "SELECT COUNT(*) FROM chat_history WHERE owner_id = ? AND chat_id = ? AND is_archived = 1",
+        (owner_id, chat_id),
+    )
+    archived_total = cursor.fetchone()[0]
+
+    section_title = "📁 АРХИВ СООБЩЕНИЙ" if is_archived == 1 else "🔴 НОВЫЕ СООБЩЕНИЯ"
     lines = [
-        f"📨 <b>Сообщения чата</b> <code>{chat_id}</code> (стр. {page + 1}/{total_pages}):\n"
+        f"<b>{section_title}</b> (чат <code>{chat_id}</code>)\n"
+        f"Стр. <b>{page + 1}/{total_pages}</b> | Новых: <b>{unread_total}</b> | Архив: <b>{archived_total}</b>\n"
     ]
+
+    max_shown_id: int | None = None
     if not rows:
-        lines.append("Сообщений нет.")
+        if is_archived == 0:
+            lines.append("Новых непрочитанных сообщений нет. Все прочитанные находятся в разделе «📁 Архив».")
+        else:
+            lines.append("Архив этого чата пока пуст.")
     else:
-        for sender_lbl, rec_lbl, msg_text, m_type, created_at in rows:
+        for row_id, sender_lbl, rec_lbl, msg_text, m_type, created_at in rows:
+            max_shown_id = row_id
             media_note = f" [{m_type}]" if m_type else ""
             body = html.escape(msg_text) if msg_text else "<i>[без текста]</i>"
             lines.append(
@@ -978,23 +1184,200 @@ async def cb_admin_chat_messages(call: types.CallbackQuery):
     if len(full_text) > 3800:
         full_text = full_text[:3800] + "\n..."
 
+    kb_rows: list[list[InlineKeyboardButton]] = []
+
+    # Навигация по страницам (от первых к поздним)
     nav_row: list[InlineKeyboardButton] = []
     if page > 0:
         nav_row.append(
-            InlineKeyboardButton(text="⬅️ Новее", callback_data=f"adm_c_{owner_id}_{chat_id}_{page - 1}")
+            InlineKeyboardButton(
+                text="⬅️ Раньше",
+                callback_data=f"adm_m_{owner_id}_{chat_id}_{is_archived}_{page - 1}",
+            )
         )
     if page + 1 < total_pages:
         nav_row.append(
-            InlineKeyboardButton(text="Старее ➡️", callback_data=f"adm_c_{owner_id}_{chat_id}_{page + 1}")
+            InlineKeyboardButton(
+                text="Дальше ➡️",
+                callback_data=f"adm_m_{owner_id}_{chat_id}_{is_archived}_{page + 1}",
+            )
         )
-
-    kb_rows: list[list[InlineKeyboardButton]] = []
     if nav_row:
         kb_rows.append(nav_row)
+
+    # Действия с непрочитанными (отправить просмотренные в архив)
+    if is_archived == 0 and unread_total > 0:
+        arch_row: list[InlineKeyboardButton] = []
+        if max_shown_id is not None:
+            arch_row.append(
+                InlineKeyboardButton(
+                    text="✅ Прочитано (стр. в архив)",
+                    callback_data=f"adm_ar_{owner_id}_{chat_id}_{max_shown_id}",
+                )
+            )
+        arch_row.append(
+            InlineKeyboardButton(
+                text="📥 Все новые в архив",
+                callback_data=f"adm_ar_{owner_id}_{chat_id}_0",
+            )
+        )
+        kb_rows.append(arch_row)
+
+    # Переключение между «Новые» и «Архив»
+    if is_archived == 0:
+        kb_rows.append([
+            InlineKeyboardButton(
+                text=f"📁 Открыть архив ({archived_total})",
+                callback_data=f"adm_m_{owner_id}_{chat_id}_1_0",
+            )
+        ])
+    else:
+        kb_rows.append([
+            InlineKeyboardButton(
+                text=f"🔴 К новым сообщениям ({unread_total})",
+                callback_data=f"adm_m_{owner_id}_{chat_id}_0_0",
+            )
+        ])
+
+    # Поиск и экспорт чата
+    kb_rows.append([
+        InlineKeyboardButton(text="🔍 Поиск", callback_data=f"adm_sr_{owner_id}_{chat_id}"),
+        InlineKeyboardButton(text="📄 Экспорт .txt", callback_data=f"adm_ex_{owner_id}_{chat_id}"),
+    ])
     kb_rows.append([InlineKeyboardButton(text="◀️ К чатам пользователя", callback_data=f"adm_u_{owner_id}")])
 
     await show_menu_screen(call, full_text, reply_markup=InlineKeyboardMarkup(inline_keyboard=kb_rows))
     await call.answer()
+
+
+@dp.callback_query(F.data.startswith("adm_ar_"))
+async def cb_admin_archive_messages(call: types.CallbackQuery):
+    """Переводит прочитанные сообщения из «Новых» в «Архив»."""
+    if not is_admin(call.from_user.id):
+        await call.answer("Недостаточно прав.", show_alert=True)
+        return
+
+    parts = call.data.replace("adm_ar_", "", 1).split("_")
+    if len(parts) != 3:
+        await call.answer("Некорректные параметры.", show_alert=True)
+        return
+
+    try:
+        owner_id = int(parts[0])
+        chat_id = int(parts[1])
+        max_id_val = int(parts[2])
+    except ValueError:
+        await call.answer("Некорректные числа.", show_alert=True)
+        return
+
+    moved = archive_chat_messages(owner_id, chat_id, max_id=max_id_val if max_id_val > 0 else None)
+    await call.answer(f"В архив перенесено: {moved}")
+
+    # Обновляем экран «Новые сообщения» с первой оставшейся страницы
+    call.data = f"adm_m_{owner_id}_{chat_id}_0_0"
+    await cb_admin_chat_messages(call)
+
+
+@dp.callback_query(F.data.startswith("adm_sr_"))
+async def cb_admin_chat_search_prompt(call: types.CallbackQuery):
+    if not is_admin(call.from_user.id):
+        await call.answer("Недостаточно прав.", show_alert=True)
+        return
+
+    parts = call.data.replace("adm_sr_", "", 1).split("_")
+    if len(parts) != 2:
+        await call.answer("Некорректные параметры.", show_alert=True)
+        return
+
+    try:
+        owner_id = int(parts[0])
+        chat_id = int(parts[1])
+    except ValueError:
+        await call.answer("Некорректные числа.", show_alert=True)
+        return
+
+    clear_admin_states(call.from_user.id)
+    waiting_for_chat_search[call.from_user.id] = (owner_id, chat_id)
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[[
+            InlineKeyboardButton(text="◀️ Назад в чат", callback_data=f"adm_m_{owner_id}_{chat_id}_0_0")
+        ]]
+    )
+    await show_menu_screen(
+        call,
+        f"🔍 <b>Поиск по переписке чата</b> <code>{chat_id}</code>\n\n"
+        "Отправьте следующим сообщением слово или фразу для поиска:",
+        reply_markup=kb,
+    )
+    await call.answer()
+
+
+@dp.message(lambda msg: msg.from_user and msg.from_user.id in waiting_for_chat_search)
+async def handle_admin_chat_search(message: types.Message):
+    admin_id = message.from_user.id
+    if not is_admin(admin_id):
+        waiting_for_chat_search.pop(admin_id, None)
+        return
+
+    owner_id, chat_id = waiting_for_chat_search.pop(admin_id)
+    query_text = (message.text or "").strip()
+    if not query_text:
+        await message.answer("⚠️ Введите текстовый запрос для поиска.")
+        return
+
+    matches = search_chat_messages(owner_id, chat_id, query_text, limit=15)
+    lines = [f"🔍 <b>Результаты поиска</b> «{html.escape(query_text)}» в чате <code>{chat_id}</code>:\n"]
+    if not matches:
+        lines.append("Совпадений не найдено.")
+    else:
+        for sender_lbl, rec_lbl, msg_text, m_type, created_at, is_arch in matches:
+            tag = "📁 архив" if is_arch else "🔴 новое"
+            media_note = f" [{m_type}]" if m_type else ""
+            lines.append(
+                f"🕒 <code>{html.escape(created_at)}</code> ({tag}){media_note}\n"
+                f"От: {html.escape(sender_lbl)} → Кому: {html.escape(rec_lbl)}\n"
+                f"{html.escape(msg_text)}\n"
+            )
+
+    out_text = "\n".join(lines)
+    if len(out_text) > 3800:
+        out_text = out_text[:3800] + "\n..."
+
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[[
+            InlineKeyboardButton(text="◀️ Вернуться в чат", callback_data=f"adm_m_{owner_id}_{chat_id}_0_0")
+        ]]
+    )
+    await message.answer(out_text, reply_markup=kb, parse_mode="HTML")
+
+
+@dp.callback_query(F.data.startswith("adm_ex_"))
+async def cb_admin_export_chat(call: types.CallbackQuery):
+    if not is_admin(call.from_user.id):
+        await call.answer("Недостаточно прав.", show_alert=True)
+        return
+
+    parts = call.data.replace("adm_ex_", "", 1).split("_")
+    if len(parts) != 2:
+        await call.answer("Некорректные параметры.", show_alert=True)
+        return
+
+    try:
+        owner_id = int(parts[0])
+        chat_id = int(parts[1])
+    except ValueError:
+        await call.answer("Некорректные числа.", show_alert=True)
+        return
+
+    txt_data = export_chat_history_txt(owner_id, chat_id).encode("utf-8")
+    doc = BufferedInputFile(txt_data, filename=f"chat_{owner_id}_{chat_id}.txt")
+    await bot.send_document(
+        call.from_user.id,
+        doc,
+        caption=f"📄 Полная история чата <code>{chat_id}</code> (владелец <code>{owner_id}</code>)",
+        parse_mode="HTML",
+    )
+    await call.answer("Файл отправлен")
 
 
 # --- АДМИН-ПАНЕЛЬ, ЦЕНЫ, ПОДАРКИ И РАССЫЛКА ---
@@ -1006,6 +1389,7 @@ def format_admin_stats_text() -> str:
         f"✅ Активных подписок: <b>{s['active_subs']}</b>\n"
         f"🎁 Использовали триал: <b>{s['trial_users']}</b>\n"
         f"💼 Владельцев с бизнес-подключением: <b>{s['connected_owners']}</b> (подключений: <b>{s['total_connections']}</b>)\n"
+        f"🔴 Непрочитанных сообщений в чатах: <b>{s['unread_chat_msgs']}</b>\n"
         f"🗂 Сообщений в базе логов: <b>{s['saved_messages']}</b>\n"
         f"👥 Всего рефералов: <b>{s['total_referrals']}</b>\n"
         f"⭐️ Начислено партнёрских звёзд: <b>{s['total_partner_stars']} ⭐️</b>"
