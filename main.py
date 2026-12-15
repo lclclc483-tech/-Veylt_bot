@@ -3,6 +3,7 @@ import html
 import io
 import logging
 import os
+import re
 import sqlite3
 from datetime import datetime, timedelta
 
@@ -305,9 +306,7 @@ def clean_display_name(raw: str | None) -> str:
     """Убирает [ID: ...] и лишние пробелы из имени или метки."""
     if not raw:
         return ""
-    import re
-    cleaned = re.sub(r"\s*\[ID:\s*-?\d+\]", "", raw).strip()
-    return cleaned
+    return re.sub(r"\s*\[ID:\s*-?\d+\]", "", raw).strip()
 
 
 def get_tariffs() -> dict[str, dict]:
@@ -1620,4 +1619,291 @@ async def handle_gift_subscription(message: types.Message):
         return
 
     parts = (message.text or "").strip().split()
-    if len(parts) != 2 or not parts[1].isdigit() or int(parts[1
+    if len(parts) != 2 or not parts[1].isdigit() or int(parts[1]) <= 0:
+        await message.answer(
+            "⚠️ Формат неверный. Отправьте ник и количество дней через пробел, например:\n"
+            "<code>@username 14</code>",
+            parse_mode="HTML",
+        )
+        return
+
+    raw_nick, days_str = parts
+    days = int(days_str)
+    target = find_user_by_username(raw_nick)
+    if not target:
+        await message.answer(
+            f"⚠️ Пользователь <code>{raw_nick}</code> не найден в базе бота. "
+            "Пусть он сначала запустит бота командой /start.",
+            parse_mode="HTML",
+        )
+        return
+
+    waiting_for_gift.discard(admin_id)
+    target_user_id, target_username, target_name = target
+    new_expires = extend_subscription(target_user_id, days)
+
+    nick_label = f"@{target_username}" if target_username else (target_name or "Пользователь")
+    await message.answer(
+        f"🎁 Подписка подарена пользователю <b>{nick_label}</b> на <b>{days} дн.</b>\n"
+        f"⏳ Новая дата окончания: <b>{new_expires.strftime('%d.%m.%Y %H:%M')}</b>",
+        reply_markup=admin_panel_kb(),
+        parse_mode="HTML",
+    )
+
+    try:
+        await bot.send_message(
+            target_user_id,
+            f"🎁 <b>Вам подарена подписка на {days} дн.!</b>\n"
+            f"⏳ Подписка активна до: <b>{new_expires.strftime('%d.%m.%Y %H:%M')}</b>",
+            reply_markup=main_menu_kb(target_user_id),
+            parse_mode="HTML",
+        )
+    except Exception as e:
+        logging.warning(f"Не удалось уведомить пользователя {target_user_id} о подарке: {e}")
+
+
+@dp.message(lambda msg: msg.from_user and msg.from_user.id in waiting_for_broadcast)
+async def handle_broadcast_message(message: types.Message):
+    admin_id = message.from_user.id
+    if not is_admin(admin_id):
+        waiting_for_broadcast.discard(admin_id)
+        return
+
+    waiting_for_broadcast.discard(admin_id)
+    user_ids = get_all_user_ids()
+    status_msg = await message.answer(
+        f"⏳ Начинаю рассылку по <b>{len(user_ids)}</b> пользователям...",
+        parse_mode="HTML",
+    )
+
+    sent_count = 0
+    failed_count = 0
+
+    for uid in user_ids:
+        try:
+            await bot.copy_message(
+                chat_id=uid,
+                from_chat_id=message.chat.id,
+                message_id=message.message_id,
+            )
+            sent_count += 1
+        except Exception:
+            failed_count += 1
+        await asyncio.sleep(0.05)
+
+    await status_msg.edit_text(
+        f"✅ <b>Рассылка завершена!</b>\n\n"
+        f"• Доставлено: <b>{sent_count}</b>\n"
+        f"• Не доставлено (блок/ошибка): <b>{failed_count}</b>",
+        reply_markup=admin_back_kb(),
+        parse_mode="HTML",
+    )
+
+
+# --- ОБРАБОТЧИКИ МЕНЮ, ОПЛАТЫ STARS И ПАРТНЁРКИ ---
+@dp.message(CommandStart())
+async def cmd_start(message: types.Message, command: CommandObject):
+    user_id = message.from_user.id
+    register_user(message.from_user)
+    clear_admin_states(user_id)
+
+    if command.args and command.args.startswith("ref_"):
+        try:
+            referrer_id = int(command.args.replace("ref_", "", 1))
+            register_referral(user_id, referrer_id)
+        except ValueError:
+            pass
+
+    kb = main_menu_kb(user_id)
+    if WELCOME_PHOTO_PATH and os.path.isfile(WELCOME_PHOTO_PATH):
+        sent_msg = await message.answer_photo(
+            photo=FSInputFile(WELCOME_PHOTO_PATH),
+            caption=start_menu_text(),
+            reply_markup=kb,
+            parse_mode="HTML",
+        )
+    else:
+        sent_msg = await message.answer(
+            start_menu_text(),
+            reply_markup=kb,
+            parse_mode="HTML",
+        )
+
+    try:
+        await bot.pin_chat_message(
+            chat_id=message.chat.id,
+            message_id=sent_msg.message_id,
+            disable_notification=True,
+        )
+    except Exception as e:
+        logging.warning(f"Не удалось закрепить стартовое сообщение у {user_id}: {e}")
+
+
+@dp.callback_query(F.data == "back_main")
+async def cb_back_main(call: types.CallbackQuery):
+    clear_admin_states(call.from_user.id)
+    await show_menu_screen(
+        call,
+        start_menu_text(),
+        reply_markup=main_menu_kb(call.from_user.id),
+    )
+    await call.answer()
+
+
+@dp.callback_query(F.data == "delete_msg")
+async def cb_delete_msg(call: types.CallbackQuery):
+    if call.message:
+        try:
+            await call.message.delete()
+        except Exception as e:
+            logging.warning(f"Не удалось удалить сообщение: {e}")
+    await call.answer()
+
+
+@dp.callback_query(F.data == "earn_stars")
+async def cb_earn_stars(call: types.CallbackQuery):
+    bot_tag = f"@{bot_username}" if bot_username else "@Veylt_bot"
+    text = (
+        f"нажмите на название бота — <code>{bot_tag}</code>\n"
+        "партнерская программа\n"
+        "участвовать\n"
+        f"за каждого пользователя купивший подписку получите {PARTNER_SHARE_PERCENT}% звезд от стоимости покупки"
+    )
+    await call.message.answer(text, reply_markup=delete_back_kb(), parse_mode="HTML")
+    await call.answer()
+
+
+@dp.callback_query(F.data == "guide")
+async def cb_guide(call: types.CallbackQuery):
+    text = (
+        "📖 <b>Инструкция:</b>\n\n"
+        "1. Активируйте пробный период или оплатите подписку в Telegram Stars ⭐️.\n"
+        "2. Скопируйте название бота @Veylt_bot\n"
+        "3. Зайдите в профиль-изменить-автоматизация чатов-в поле встваьте название бота и нажмите добавить"
+    )
+    await show_menu_screen(call, text, reply_markup=back_kb())
+    await call.answer()
+
+
+@dp.callback_query(F.data == "activate_trial")
+async def cb_activate_trial(call: types.CallbackQuery):
+    user_id = call.from_user.id
+    _, trial_used = get_subscription_info(user_id)
+    if trial_used:
+        await call.answer("Пробный период уже был использован.", show_alert=True)
+        return
+
+    new_exp = extend_subscription(user_id, TRIAL_DAYS, mark_trial=True)
+    await show_menu_screen(
+        call,
+        f"✅ <b>Пробный период на {TRIAL_DAYS} дня активирован!</b>\n"
+        f"⏳ Активен до: <b>{new_exp.strftime('%d.%m.%Y %H:%M')}</b>",
+        reply_markup=main_menu_kb(user_id),
+    )
+    await call.answer()
+
+
+@dp.callback_query(F.data == "my_sub")
+async def cb_my_sub(call: types.CallbackQuery):
+    user_id = call.from_user.id
+    expires_at, _ = get_subscription_info(user_id)
+    if expires_at and expires_at > datetime.now():
+        status_text = (
+            f"✅ <b>Подписка активна</b>\n"
+            f"⏳ Действует до: <b>{expires_at.strftime('%d.%m.%Y %H:%M')}</b>"
+        )
+    else:
+        status_text = "❌ <b>Подписка не активна</b>"
+    await show_menu_screen(call, status_text, reply_markup=back_kb())
+    await call.answer()
+
+
+@dp.callback_query(F.data == "tariffs")
+async def cb_tariffs(call: types.CallbackQuery):
+    tariffs = get_tariffs()
+    text = (
+        "⭐️ <b>Выберите тариф (оплата в Telegram Stars):</b>\n\n"
+        "В подписку входит доступ к функциям отслеживания удалённых/изменённых сообщений "
+        "и перехвата медиа в подключённом бизнес-аккаунте.\n"
+        f"• 7 дней — <b>{tariffs['7']['price_stars']} ⭐️</b>\n"
+        f"• 30 дней — <b>{tariffs['30']['price_stars']} ⭐️</b>\n"
+        f"• 90 дней — <b>{tariffs['90']['price_stars']} ⭐️</b>"
+    )
+    await show_menu_screen(call, text, reply_markup=tariffs_kb())
+    await call.answer()
+
+
+@dp.callback_query(F.data.startswith("buy_"))
+async def cb_buy_tariff(call: types.CallbackQuery):
+    tariff_key = call.data.replace("buy_", "", 1)
+    tariffs = get_tariffs()
+    tariff = tariffs.get(tariff_key)
+    if not tariff:
+        await call.answer("Тариф не найден.", show_alert=True)
+        return
+
+    price_stars = int(tariff["price_stars"])
+    await bot.send_invoice(
+        chat_id=call.from_user.id,
+        title=f"Подписка «{tariff['title']}»",
+        description=f"Доступ к функциям @Veylt_bot на {tariff['days']} дн.",
+        payload=f"tariff:{tariff_key}",
+        provider_token="",
+        currency="XTR",
+        prices=[LabeledPrice(label=tariff["title"], amount=price_stars)],
+    )
+    await call.answer()
+
+
+@dp.pre_checkout_query()
+async def on_pre_checkout(pre_checkout_query: PreCheckoutQuery):
+    await pre_checkout_query.answer(ok=True)
+
+
+@dp.message(F.successful_payment)
+async def on_successful_payment(message: types.Message):
+    sp = message.successful_payment
+    if not sp or not message.from_user:
+        return
+
+    payload = sp.invoice_payload or ""
+    if not payload.startswith("tariff:"):
+        return
+
+    tariff_key = payload.replace("tariff:", "", 1)
+    tariff = get_tariffs().get(tariff_key)
+    if not tariff:
+        return
+
+    user_id = message.from_user.id
+    new_expires = extend_subscription(user_id, tariff["days"])
+    await process_partner_reward(user_id, int(sp.total_amount))
+
+    await message.answer(
+        f"✅ <b>Оплата в Stars прошла! Подписка оформлена и выдана.</b>\n"
+        f"• Тариф: <b>{tariff['title']}</b> ({sp.total_amount} ⭐️)\n"
+        f"• Действует до: <b>{new_expires.strftime('%d.%m.%Y %H:%M')}</b>",
+        reply_markup=main_menu_kb(user_id),
+        parse_mode="HTML",
+    )
+
+
+# --- ЗАПУСК НА СЕРВЕРЕ ---
+async def main():
+    global bot_username
+    me = await bot.get_me()
+    bot_username = me.username or ""
+
+    while True:
+        try:
+            await bot.delete_webhook(drop_pending_updates=True)
+            await dp.start_polling(bot)
+        except asyncio.CancelledError:
+            break
+        except Exception as e:
+            logging.error(f"Сбой бота, перезапуск через 5 сек: {e}")
+            await asyncio.sleep(5)
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
