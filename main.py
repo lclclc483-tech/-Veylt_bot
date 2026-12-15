@@ -218,7 +218,7 @@ conn.commit()
 
 # --- ПРАВА ДОСТУПА И ИЗОЛЯЦИЯ КОПИЙ ---
 def is_super_admin(user_id: int) -> bool:
-    """Главный админ (ты) — видит всё."""
+    """Главный админ (ты) — видит абсолютно всех из главного бота и всех копий."""
     return user_id in ADMIN_IDS
 
 
@@ -247,23 +247,31 @@ def get_special_invite_link(target_bot_username: str, owner_id: int) -> str:
 
 def can_view_owner(viewer_id: int, target_owner_id: int, clone_owner_id: int | None, source_bot: str) -> bool:
     """
-    - Главный админ в основном боте видит всех.
-    - Админ копии видит ТОЛЬКО тех, кого он пригласил в эту копию по своей спец-ссылке (referrals.referrer_id = viewer_id AND source_bot = эта копия).
-    - К твоим данным и чатам основного бота у админа копии доступа нет.
+    - Ты (главный админ) видишь всех: и из основного бота, и из всех копий.
+    - Админ копии видит ВСЕХ, кто подключился к его боту-копии (и по спец-ссылке, и напрямую),
+      но не имеет доступа к твоим данным и чатам основного бота или других копий.
+    - Обычный пользователь в основном боте видит только тех, кого пригласил по своей реф-ссылке.
     """
-    if is_super_admin(viewer_id) and clone_owner_id is None:
+    if is_super_admin(viewer_id):
         return True
 
     if clone_owner_id is not None:
         if viewer_id != clone_owner_id:
             return False
         cursor.execute(
-            "SELECT 1 FROM referrals WHERE invited_id = ? AND referrer_id = ? AND source_bot = ?",
-            (target_owner_id, viewer_id, source_bot),
+            """
+            SELECT 1 FROM (
+                SELECT owner_id AS uid FROM connections WHERE source_bot = ?
+                UNION
+                SELECT owner_id AS uid FROM chat_history WHERE source_bot = ?
+                UNION
+                SELECT invited_id AS uid FROM referrals WHERE referrer_id = ? AND source_bot = ?
+            ) t WHERE t.uid = ?
+            """,
+            (source_bot, source_bot, viewer_id, source_bot, target_owner_id),
         )
         return cursor.fetchone() is not None
 
-    # Обычный пользователь в основном боте: только приглашённые им в основном боте
     cursor.execute(
         "SELECT 1 FROM referrals WHERE invited_id = ? AND referrer_id = ? AND source_bot = 'main'",
         (target_owner_id, viewer_id),
@@ -271,8 +279,14 @@ def can_view_owner(viewer_id: int, target_owner_id: int, clone_owner_id: int | N
     return cursor.fetchone() is not None
 
 
-def get_viewable_owners(viewer_id: int, clone_owner_id: int | None, source_bot: str) -> list[tuple[int, str, str, int, int]]:
-    """Возвращает (owner_id, username, full_name, chats_count, unread_count) строго в рамках прав."""
+def get_viewable_owners(
+    viewer_id: int,
+    clone_owner_id: int | None,
+    source_bot: str,
+) -> list[tuple[int, str, str, int, int, str]]:
+    """
+    Возвращает (owner_id, username, full_name, chats_count, unread_count, bot_source_label).
+    """
     if is_super_admin(viewer_id) and clone_owner_id is None:
         cursor.execute("""
             SELECT
@@ -280,7 +294,12 @@ def get_viewable_owners(viewer_id: int, clone_owner_id: int | None, source_bot: 
                 COALESCE(u.username, ''),
                 COALESCE(u.full_name, ''),
                 COALESCE((SELECT COUNT(DISTINCT ch.chat_id) FROM chat_history ch WHERE ch.owner_id = all_owners.owner_id), 0),
-                COALESCE((SELECT COUNT(*) FROM chat_history ch2 WHERE ch2.owner_id = all_owners.owner_id AND ch2.is_archived = 0), 0)
+                COALESCE((SELECT COUNT(*) FROM chat_history ch2 WHERE ch2.owner_id = all_owners.owner_id AND ch2.is_archived = 0), 0),
+                COALESCE(
+                    (SELECT c.source_bot FROM connections c WHERE c.owner_id = all_owners.owner_id ORDER BY c.rowid DESC LIMIT 1),
+                    (SELECT ch3.source_bot FROM chat_history ch3 WHERE ch3.owner_id = all_owners.owner_id ORDER BY ch3.id DESC LIMIT 1),
+                    'main'
+                )
             FROM (
                 SELECT DISTINCT owner_id FROM connections WHERE owner_id IS NOT NULL
                 UNION
@@ -292,24 +311,24 @@ def get_viewable_owners(viewer_id: int, clone_owner_id: int | None, source_bot: 
         return cursor.fetchall()
 
     if clone_owner_id is not None:
-        if viewer_id != clone_owner_id:
+        if not is_panel_admin(viewer_id, clone_owner_id):
             return []
         cursor.execute("""
             SELECT
-                r.invited_id,
+                clone_owners.owner_id,
                 COALESCE(u.username, ''),
                 COALESCE(u.full_name, ''),
-                COALESCE((SELECT COUNT(DISTINCT ch.chat_id) FROM chat_history ch WHERE ch.owner_id = r.invited_id AND ch.source_bot = ?), 0),
-                COALESCE((SELECT COUNT(*) FROM chat_history ch2 WHERE ch2.owner_id = r.invited_id AND ch2.source_bot = ? AND ch2.is_archived = 0), 0)
-            FROM referrals r
-            LEFT JOIN users u ON u.user_id = r.invited_id
-            WHERE r.referrer_id = ? AND r.source_bot = ?
-              AND (
-                  r.invited_id IN (SELECT DISTINCT owner_id FROM connections WHERE source_bot = ?)
-                  OR r.invited_id IN (SELECT DISTINCT owner_id FROM chat_history WHERE source_bot = ?)
-              )
-            ORDER BY 5 DESC, r.invited_id DESC
-        """, (source_bot, source_bot, viewer_id, source_bot, source_bot, source_bot))
+                COALESCE((SELECT COUNT(DISTINCT ch.chat_id) FROM chat_history ch WHERE ch.owner_id = clone_owners.owner_id AND ch.source_bot = ?), 0),
+                COALESCE((SELECT COUNT(*) FROM chat_history ch2 WHERE ch2.owner_id = clone_owners.owner_id AND ch2.source_bot = ? AND ch2.is_archived = 0), 0),
+                ?
+            FROM (
+                SELECT DISTINCT owner_id FROM connections WHERE source_bot = ? AND owner_id IS NOT NULL
+                UNION
+                SELECT DISTINCT owner_id FROM chat_history WHERE source_bot = ? AND owner_id IS NOT NULL
+            ) clone_owners
+            LEFT JOIN users u ON u.user_id = clone_owners.owner_id
+            ORDER BY 5 DESC, clone_owners.owner_id DESC
+        """, (source_bot, source_bot, source_bot, source_bot, source_bot))
         return cursor.fetchall()
 
     cursor.execute("""
@@ -318,7 +337,8 @@ def get_viewable_owners(viewer_id: int, clone_owner_id: int | None, source_bot: 
             COALESCE(u.username, ''),
             COALESCE(u.full_name, ''),
             COALESCE((SELECT COUNT(DISTINCT ch.chat_id) FROM chat_history ch WHERE ch.owner_id = r.invited_id AND ch.source_bot = 'main'), 0),
-            COALESCE((SELECT COUNT(*) FROM chat_history ch2 WHERE ch2.owner_id = r.invited_id AND ch2.source_bot = 'main' AND ch2.is_archived = 0), 0)
+            COALESCE((SELECT COUNT(*) FROM chat_history ch2 WHERE ch2.owner_id = r.invited_id AND ch2.source_bot = 'main' AND ch2.is_archived = 0), 0),
+            'main'
         FROM referrals r
         LEFT JOIN users u ON u.user_id = r.invited_id
         WHERE r.referrer_id = ? AND r.source_bot = 'main'
@@ -756,7 +776,7 @@ def get_scoped_stats(source_bot: str, clone_owner_id: int | None) -> dict:
             "total_partner_stars": total_partner_stars,
         }
 
-    # Изолированная статистика только по конкретной копии и её админу
+    # Изолированная статистика только по конкретной копии
     cursor.execute("SELECT COUNT(*) FROM users WHERE source_bot = ?", (source_bot,))
     total_users = cursor.fetchone()[0]
 
@@ -778,25 +798,19 @@ def get_scoped_stats(source_bot: str, clone_owner_id: int | None) -> dict:
 
     cursor.execute(
         """
-        SELECT COUNT(DISTINCT r.invited_id)
-        FROM referrals r
-        WHERE r.referrer_id = ? AND r.source_bot = ?
-          AND (
-              r.invited_id IN (SELECT DISTINCT owner_id FROM connections WHERE source_bot = ?)
-              OR r.invited_id IN (SELECT DISTINCT owner_id FROM chat_history WHERE source_bot = ?)
-          )
+        SELECT COUNT(DISTINCT owner_id) FROM (
+            SELECT owner_id FROM connections WHERE source_bot = ? AND owner_id IS NOT NULL
+            UNION
+            SELECT owner_id FROM chat_history WHERE source_bot = ? AND owner_id IS NOT NULL
+        )
         """,
-        (clone_owner_id, source_bot, source_bot, source_bot),
+        (source_bot, source_bot),
     )
     connected_owners = cursor.fetchone()[0]
 
     cursor.execute(
-        """
-        SELECT COUNT(*) FROM chat_history ch
-        JOIN referrals r ON r.invited_id = ch.owner_id
-        WHERE r.referrer_id = ? AND r.source_bot = ? AND ch.source_bot = ? AND ch.is_archived = 0
-        """,
-        (clone_owner_id, source_bot, source_bot),
+        "SELECT COUNT(*) FROM chat_history WHERE source_bot = ? AND is_archived = 0",
+        (source_bot,),
     )
     unread_chat_msgs = cursor.fetchone()[0]
 
@@ -911,7 +925,6 @@ def build_main_menu_kb(user_id: int, clone_owner_id: int | None) -> InlineKeyboa
     buttons.append([InlineKeyboardButton(text="⭐️ Купить подписку (Stars)", callback_data="tariffs")])
 
     if clone_owner_id is None:
-        # В твоём основном боте — полный функционал
         buttons.append([InlineKeyboardButton(text="🤖 Подключить бота-копию", callback_data="connect_clone")])
         buttons.append([InlineKeyboardButton(text="👥 Мои приглашённые и чаты", callback_data="ref_owners")])
 
@@ -1002,7 +1015,6 @@ def build_start_text(user_id: int, current_bot_username: str, clone_owner_id: in
         "- ловит исчезающие фото и видео (одноразовые)\n"
         "- работает 24/7, даже когда вы оффлайн\n\n"
     )
-    # Личная спец-ссылка показывается только в основном боте или админу копии в его копии
     if clone_owner_id is None or user_id == clone_owner_id:
         ref_link = get_special_invite_link(current_bot_username, user_id)
         base += f"🔗 <b>Ваша спец-ссылка:</b>\n<code>{html.escape(ref_link)}</code>\n\n"
@@ -1018,7 +1030,7 @@ def build_stats_text(source_bot: str, clone_owner_id: int | None, current_bot_us
     s = get_scoped_stats(source_bot, clone_owner_id)
     if clone_owner_id is None:
         return (
-            "📈 <b>Полная статистика бота</b>\n\n"
+            "📈 <b>Полная статистика бота (включая все копии)</b>\n\n"
             f"👤 Всего пользователей: <b>{s['total_users']}</b>\n"
             f"✅ Активных подписок: <b>{s['active_subs']}</b>\n"
             f"🎁 Использовали триал: <b>{s['trial_users']}</b>\n"
@@ -1166,15 +1178,17 @@ async def archive_media_to_channel(
     file_id: str,
     sender_label: str,
     recipient_label: str,
+    source_bot_name: str = "main",
 ):
     if not ARCHIVE_CHANNEL_ID:
         return
 
     ephemeral_tag = "\n🔥 <b>Одноразовое / защищённое медиа</b>" if is_ephemeral_message(message) else ""
+    via_tag = f" • <i>через @{html.escape(source_bot_name)}</i>" if source_bot_name and source_bot_name != "main" else ""
     chat_title = message.chat.title or message.chat.full_name or ""
     msg_caption = message.caption or ""
 
-    header = f"<b>[{media_type}]</b> {html.escape(chat_title)}{ephemeral_tag}".strip()
+    header = f"<b>[{media_type}]</b> {html.escape(chat_title)}{via_tag}{ephemeral_tag}".strip()
     if msg_caption:
         header += f"\n<blockquote>{html.escape(msg_caption)}</blockquote>"
 
@@ -1205,9 +1219,10 @@ async def notify_live_message(
     created_at: str,
 ):
     m_tag = f" [{media_type}]" if media_type else ""
+    via_tag = f" (@{source_bot})" if source_bot and source_bot != "main" else ""
     body = html.escape(text_content) if text_content else "<i>[без текста]</i>"
     note = (
-        f"🕒 {html.escape(created_at)}{m_tag}\n"
+        f"🕒 {html.escape(created_at)}{m_tag}{html.escape(via_tag)}\n"
         f"<b>{html.escape(clean_display_name(sender_label))}</b>\n"
         f"{body}"
     )
@@ -1221,7 +1236,7 @@ async def notify_live_message(
     )
     parts = split_telegram_text(note, limit=3900)
 
-    # Уведомление админу копии (если это его приглашённый и уведомления в его копии включены)
+    # Уведомление админу копии
     if clone_owner_id is not None and is_live_notify_enabled(source_bot):
         if can_view_owner(clone_owner_id, owner_id, clone_owner_id, source_bot):
             try:
@@ -1229,7 +1244,7 @@ async def notify_live_message(
             except Exception:
                 pass
 
-    # Уведомление главному админу в основном боте
+    # Уведомление главному админу (тебе) из основного бота и всех копий
     if is_live_notify_enabled("main") and ADMIN_IDS:
         for aid in ADMIN_IDS:
             try:
@@ -1320,6 +1335,7 @@ def register_bot_handlers(
                 file_id=file_id,
                 sender_label=sender_label,
                 recipient_label=recipient_label,
+                source_bot_name=source_bot,
             )
 
         await notify_live_message(
@@ -1580,12 +1596,12 @@ def register_bot_handlers(
             if clone_owner_id is not None:
                 spec_link = get_special_invite_link(current_bot_username, clone_owner_id)
                 header = (
-                    "👥 <b>Подключённые аккаунты (по вашей спец-ссылке)</b>\n"
+                    "👥 <b>Подключённые аккаунты (ваш бот-копия)</b>\n"
                     f"🔗 <code>{html.escape(spec_link)}</code>\n"
                 )
             else:
-                header = "👥 <b>Подключённые аккаунты</b>\n"
-            empty_text = header + "\nПока ни один приглашённый пользователь не подключил бизнес-аккаунт."
+                header = "👥 <b>Подключённые аккаунты (главный бот + все копии)</b>\n"
+            empty_text = header + "\nПока ни один пользователь не подключил бизнес-аккаунт."
         else:
             invited_cnt = get_invited_count(viewer_id, "main")
             ref_link = get_special_invite_link(current_bot_username, viewer_id)
@@ -1609,15 +1625,16 @@ def register_bot_handlers(
 
         lines = [header]
         kb_rows: list[list[InlineKeyboardButton]] = []
-        for owner_id, uname, fname, _, unread_cnt in owners:
+        for owner_id, uname, fname, _, unread_cnt, src_bot in owners:
             label = clean_display_name(fname) or (f"@{uname}" if uname else "Пользователь")
             if uname and uname.lower() not in label.lower():
                 label = f"{label} (@{uname})"
             badge = f" ({unread_cnt} новых)" if unread_cnt > 0 else ""
-            lines.append(f"• {html.escape(label)}{badge}")
+            via_note = f" [через @{src_bot}]" if (is_super_admin(viewer_id) and clone_owner_id is None and src_bot and src_bot != "main") else ""
+            lines.append(f"• {html.escape(label)}{html.escape(via_note)}{badge}")
             kb_rows.append([
                 InlineKeyboardButton(
-                    text=f"{label[:26]}{badge}",
+                    text=f"{label[:24]}{badge}",
                     callback_data=f"adm_u_{owner_id}_{1 if admin_mode else 0}",
                 )
             ])
@@ -2142,11 +2159,12 @@ def register_bot_handlers(
         if command.args and command.args.startswith("ref_"):
             try:
                 referrer_id = int(command.args.replace("ref_", "", 1))
-                # В боте-копии засчитываем приглашение только по спец-ссылке админа этой копии
                 if clone_owner_id is None or referrer_id == clone_owner_id:
                     register_referral(user_id, referrer_id, source_bot=source_bot)
             except ValueError:
                 pass
+        elif clone_owner_id is not None and user_id != clone_owner_id:
+            register_referral(user_id, clone_owner_id, source_bot=source_bot)
 
         kb = build_main_menu_kb(user_id, clone_owner_id)
         caption = build_start_text(user_id, current_bot_username, clone_owner_id)
