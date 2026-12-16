@@ -218,12 +218,12 @@ conn.commit()
 
 # --- ПРАВА ДОСТУПА И ИЗОЛЯЦИЯ КОПИЙ ---
 def is_super_admin(user_id: int) -> bool:
-    """Главный админ (ты) — видит абсолютно всех из главного бота и всех копий."""
+    """Главный админ — видит всех из главного бота и всех копий."""
     return user_id in ADMIN_IDS
 
 
 def is_panel_admin(user_id: int, clone_owner_id: int | None) -> bool:
-    """Админ панели: в главном боте — только ты; в боте-копии — админ этой копии (и ты)."""
+    """Админ панели: в главном боте — главный админ; в боте-копии — админ этой копии (и главный админ)."""
     if is_super_admin(user_id):
         return True
     if clone_owner_id is not None and user_id == clone_owner_id:
@@ -246,12 +246,6 @@ def get_special_invite_link(target_bot_username: str, owner_id: int) -> str:
 
 
 def can_view_owner(viewer_id: int, target_owner_id: int, clone_owner_id: int | None, source_bot: str) -> bool:
-    """
-    - Ты (главный админ) видишь всех: и из основного бота, и из всех копий.
-    - Админ копии видит ВСЕХ, кто подключился к его боту-копии (и по спец-ссылке, и напрямую),
-      но не имеет доступа к твоим данным и чатам основного бота или других копий.
-    - Обычный пользователь в основном боте видит только тех, кого пригласил по своей реф-ссылке.
-    """
     if is_super_admin(viewer_id):
         return True
 
@@ -284,9 +278,7 @@ def get_viewable_owners(
     clone_owner_id: int | None,
     source_bot: str,
 ) -> list[tuple[int, str, str, int, int, str]]:
-    """
-    Возвращает (owner_id, username, full_name, chats_count, unread_count, bot_source_label).
-    """
+    """Возвращает (owner_id, username, full_name, chats_count, unread_count, bot_source_label)."""
     if is_super_admin(viewer_id) and clone_owner_id is None:
         cursor.execute("""
             SELECT
@@ -776,7 +768,6 @@ def get_scoped_stats(source_bot: str, clone_owner_id: int | None) -> dict:
             "total_partner_stars": total_partner_stars,
         }
 
-    # Изолированная статистика только по конкретной копии
     cursor.execute("SELECT COUNT(*) FROM users WHERE source_bot = ?", (source_bot,))
     total_users = cursor.fetchone()[0]
 
@@ -922,14 +913,15 @@ def build_main_menu_kb(user_id: int, clone_owner_id: int | None) -> InlineKeyboa
                 callback_data="activate_trial",
             )
         ])
-    buttons.append([InlineKeyboardButton(text="⭐️ Купить подписку (Stars)", callback_data="tariffs")])
 
     if clone_owner_id is None:
-        buttons.append([InlineKeyboardButton(text="🤖 Подключить бота-копию", callback_data="connect_clone")])
+        buttons.append([InlineKeyboardButton(text="⭐️ Купить подписку (Stars)", callback_data="tariffs")])
+        if is_super_admin(user_id):
+            buttons.append([InlineKeyboardButton(text="🤖 Подключить бота-копию", callback_data="connect_clone")])
         buttons.append([InlineKeyboardButton(text="👥 Мои приглашённые и чаты", callback_data="ref_owners")])
+        buttons.append([InlineKeyboardButton(text="⭐️ Заработать звёзды", callback_data="earn_stars")])
 
     buttons.extend([
-        [InlineKeyboardButton(text="⭐️ Заработать звёзды", callback_data="earn_stars")],
         [InlineKeyboardButton(text="📊 Моя подписка", callback_data="my_sub")],
         [InlineKeyboardButton(text="📖 Инструкция", callback_data="guide")],
     ])
@@ -1244,7 +1236,7 @@ async def notify_live_message(
             except Exception:
                 pass
 
-    # Уведомление главному админу (тебе) из основного бота и всех копий
+    # Уведомление главному админу из основного бота и всех копий
     if is_live_notify_enabled("main") and ADMIN_IDS:
         for aid in ADMIN_IDS:
             try:
@@ -1453,11 +1445,14 @@ def register_bot_handlers(
                 """, (conn_id, deleted.chat.id, msg_id))
                 conn.commit()
 
-    # --- ПОДКЛЮЧЕНИЕ КОПИИ (ТОЛЬКО В ГЛАВНОМ БОТЕ) ---
+    # --- ПОДКЛЮЧЕНИЕ КОПИИ (ТОЛЬКО ДЛЯ ГЛАВНОГО АДМИНА В ГЛАВНОМ БОТЕ) ---
     if is_main_bot:
         @target_dp.callback_query(F.data == "connect_clone")
         async def cb_connect_clone(call: types.CallbackQuery):
             user_id = call.from_user.id
+            if not is_super_admin(user_id):
+                await call.answer("Недостаточно прав.", show_alert=True)
+                return
             clear_states(source_bot, user_id)
             waiting_for_clone_token.add(user_id)
 
@@ -1482,6 +1477,9 @@ def register_bot_handlers(
         @target_dp.message(lambda msg: msg.from_user and msg.from_user.id in waiting_for_clone_token)
         async def handle_clone_token_input(message: types.Message):
             user_id = message.from_user.id
+            if not is_super_admin(user_id):
+                waiting_for_clone_token.discard(user_id)
+                return
             raw_token = (message.text or "").strip()
 
             if not re.match(r"^\d+:[A-Za-z0-9_-]{20,}$", raw_token):
@@ -1532,7 +1530,7 @@ def register_bot_handlers(
                 parse_mode="HTML",
             )
 
-    # --- АДМИН-ПАНЕЛЬ (ТВОЯ В ГЛАВНОМ БОТЕ И ЛИЧНАЯ У АДМИНА КОПИИ В ЕГО КОПИИ) ---
+    # --- АДМИН-ПАНЕЛЬ ---
     @target_dp.message(Command("admin"))
     async def cmd_admin(message: types.Message):
         register_user(message.from_user, source_bot=source_bot)
@@ -2239,25 +2237,13 @@ def register_bot_handlers(
                 logging.warning(f"Не удалось удалить сообщение: {e}")
         await call.answer()
 
-    @target_dp.callback_query(F.data == "earn_stars")
-    async def cb_earn_stars(call: types.CallbackQuery):
-        tag = f"@{current_bot_username}" if current_bot_username else "@Veylt_bot"
-        text = (
-            f"нажмите на название бота — <code>{html.escape(tag)}</code>\n"
-            "партнерская программа\n"
-            "участвовать\n"
-            f"за каждого пользователя купивший подписку получите {PARTNER_SHARE_PERCENT}% звезд от стоимости покупки"
-        )
-        await call.message.answer(text, reply_markup=delete_back_kb(), parse_mode="HTML")
-        await call.answer()
-
     @target_dp.callback_query(F.data == "guide")
     async def cb_guide(call: types.CallbackQuery):
         tag = f"@{current_bot_username}" if current_bot_username else "@Veylt_bot"
         text = (
             "📖 <b>Инструкция:</b>\n\n"
-            "1. Активируйте пробный период или оплатите подписку в Telegram Stars ⭐️.\n"
-            f"2. Скопируйте название бота {html.escape(tag)}\n"
+            "1. Активируйте пробный период или подписку.\n"
+            f"2. Скопируйте название бота <code>{html.escape(tag)}</code>\n"
             "3. Зайдите в профиль-изменить-автоматизация чатов-в поле встваьте название бота и нажмите добавить"
         )
         await show_menu_screen(target_bot, call, text, reply_markup=back_kb())
@@ -2295,72 +2281,85 @@ def register_bot_handlers(
         await show_menu_screen(target_bot, call, status_text, reply_markup=back_kb())
         await call.answer()
 
-    @target_dp.callback_query(F.data == "tariffs")
-    async def cb_tariffs(call: types.CallbackQuery):
-        tariffs = get_tariffs()
-        text = (
-            "⭐️ <b>Выберите тариф (оплата в Telegram Stars):</b>\n\n"
-            "В подписку входит доступ к функциям отслеживания удалённых/изменённых сообщений "
-            "и перехвата медиа в подключённом бизнес-аккаунте.\n"
-            f"• 7 дней — <b>{tariffs['7']['price_stars']} ⭐️</b>\n"
-            f"• 30 дней — <b>{tariffs['30']['price_stars']} ⭐️</b>\n"
-            f"• 90 дней — <b>{tariffs['90']['price_stars']} ⭐️</b>"
-        )
-        await show_menu_screen(target_bot, call, text, reply_markup=tariffs_kb())
-        await call.answer()
+    if is_main_bot:
+        @target_dp.callback_query(F.data == "earn_stars")
+        async def cb_earn_stars(call: types.CallbackQuery):
+            tag = f"@{current_bot_username}" if current_bot_username else "@Veylt_bot"
+            text = (
+                f"нажмите на название бота — <code>{html.escape(tag)}</code>\n"
+                "партнерская программа\n"
+                "участвовать\n"
+                f"за каждого пользователя купивший подписку получите {PARTNER_SHARE_PERCENT}% звезд от стоимости покупки"
+            )
+            await call.message.answer(text, reply_markup=delete_back_kb(), parse_mode="HTML")
+            await call.answer()
 
-    @target_dp.callback_query(F.data.startswith("buy_"))
-    async def cb_buy_tariff(call: types.CallbackQuery):
-        tariff_key = call.data.replace("buy_", "", 1)
-        tariffs = get_tariffs()
-        tariff = tariffs.get(tariff_key)
-        if not tariff:
-            await call.answer("Тариф не найден.", show_alert=True)
-            return
+        @target_dp.callback_query(F.data == "tariffs")
+        async def cb_tariffs(call: types.CallbackQuery):
+            tariffs = get_tariffs()
+            text = (
+                "⭐️ <b>Выберите тариф (оплата в Telegram Stars):</b>\n\n"
+                "В подписку входит доступ к функциям отслеживания удалённых/изменённых сообщений "
+                "и перехвата медиа в подключённом бизнес-аккаунте.\n"
+                f"• 7 дней — <b>{tariffs['7']['price_stars']} ⭐️</b>\n"
+                f"• 30 дней — <b>{tariffs['30']['price_stars']} ⭐️</b>\n"
+                f"• 90 дней — <b>{tariffs['90']['price_stars']} ⭐️</b>"
+            )
+            await show_menu_screen(target_bot, call, text, reply_markup=tariffs_kb())
+            await call.answer()
 
-        tag = f"@{current_bot_username}" if current_bot_username else "@Veylt_bot"
-        price_stars = int(tariff["price_stars"])
-        await target_bot.send_invoice(
-            chat_id=call.from_user.id,
-            title=f"Подписка «{tariff['title']}»",
-            description=f"Доступ к функциям {tag} на {tariff['days']} дн.",
-            payload=f"tariff:{tariff_key}",
-            provider_token="",
-            currency="XTR",
-            prices=[LabeledPrice(label=tariff["title"], amount=price_stars)],
-        )
-        await call.answer()
+        @target_dp.callback_query(F.data.startswith("buy_"))
+        async def cb_buy_tariff(call: types.CallbackQuery):
+            tariff_key = call.data.replace("buy_", "", 1)
+            tariffs = get_tariffs()
+            tariff = tariffs.get(tariff_key)
+            if not tariff:
+                await call.answer("Тариф не найден.", show_alert=True)
+                return
 
-    @target_dp.pre_checkout_query()
-    async def on_pre_checkout(pre_checkout_query: PreCheckoutQuery):
-        await pre_checkout_query.answer(ok=True)
+            tag = f"@{current_bot_username}" if current_bot_username else "@Veylt_bot"
+            price_stars = int(tariff["price_stars"])
+            await target_bot.send_invoice(
+                chat_id=call.from_user.id,
+                title=f"Подписка «{tariff['title']}»",
+                description=f"Доступ к функциям {tag} на {tariff['days']} дн.",
+                payload=f"tariff:{tariff_key}",
+                provider_token="",
+                currency="XTR",
+                prices=[LabeledPrice(label=tariff["title"], amount=price_stars)],
+            )
+            await call.answer()
 
-    @target_dp.message(F.successful_payment)
-    async def on_successful_payment(message: types.Message):
-        sp = message.successful_payment
-        if not sp or not message.from_user:
-            return
+        @target_dp.pre_checkout_query()
+        async def on_pre_checkout(pre_checkout_query: PreCheckoutQuery):
+            await pre_checkout_query.answer(ok=True)
 
-        payload = sp.invoice_payload or ""
-        if not payload.startswith("tariff:"):
-            return
+        @target_dp.message(F.successful_payment)
+        async def on_successful_payment(message: types.Message):
+            sp = message.successful_payment
+            if not sp or not message.from_user:
+                return
 
-        tariff_key = payload.replace("tariff:", "", 1)
-        tariff = get_tariffs().get(tariff_key)
-        if not tariff:
-            return
+            payload = sp.invoice_payload or ""
+            if not payload.startswith("tariff:"):
+                return
 
-        user_id = message.from_user.id
-        new_expires = extend_subscription(user_id, tariff["days"])
-        await process_partner_reward(user_id, int(sp.total_amount))
+            tariff_key = payload.replace("tariff:", "", 1)
+            tariff = get_tariffs().get(tariff_key)
+            if not tariff:
+                return
 
-        await message.answer(
-            f"✅ <b>Оплата в Stars прошла! Подписка оформлена и выдана.</b>\n"
-            f"• Тариф: <b>{tariff['title']}</b> ({sp.total_amount} ⭐️)\n"
-            f"• Действует до: <b>{new_expires.strftime('%d.%m.%Y %H:%M')}</b>",
-            reply_markup=build_main_menu_kb(user_id, clone_owner_id),
-            parse_mode="HTML",
-        )
+            user_id = message.from_user.id
+            new_expires = extend_subscription(user_id, tariff["days"])
+            await process_partner_reward(user_id, int(sp.total_amount))
+
+            await message.answer(
+                f"✅ <b>Оплата в Stars прошла! Подписка оформлена и выдана.</b>\n"
+                f"• Тариф: <b>{tariff['title']}</b> ({sp.total_amount} ⭐️)\n"
+                f"• Действует до: <b>{new_expires.strftime('%d.%m.%Y %H:%M')}</b>",
+                reply_markup=build_main_menu_kb(user_id, clone_owner_id),
+                parse_mode="HTML",
+            )
 
 
 # --- ЗАПУСК БОТОВ-КОПИЙ И ОСНОВНОГО БОТА ---
