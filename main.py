@@ -1756,6 +1756,7 @@ def register_bot_handlers(
 
         section_title = "📁 Архив" if is_archived == 1 else "🔴 Новые сообщения"
         lines = [f"<b>{section_title}</b>\n"]
+        media_items_to_send: list[tuple[str, str, str, str]] = []
 
         max_shown_id: int | None = None
         if not rows:
@@ -1773,6 +1774,22 @@ def register_bot_handlers(
                     f"🕒 {html.escape(created_at)} | <b>{html.escape(sender_clean)}</b>{media_note}\n"
                     f"{body}\n"
                 )
+
+                if m_type:
+                    if scoped_bot:
+                        cursor.execute(
+                            "SELECT file_id FROM chat_history WHERE id = ? AND source_bot = ?",
+                            (row_id, scoped_bot),
+                        )
+                    else:
+                        cursor.execute(
+                            "SELECT file_id FROM chat_history WHERE id = ?",
+                            (row_id,),
+                        )
+                    frow = cursor.fetchone()
+                    saved_file_id = (frow[0] or "").strip() if frow else ""
+                    if saved_file_id:
+                        media_items_to_send.append((m_type, saved_file_id, sender_clean, created_at))
 
         full_text = "\n".join(lines)
         kb_rows: list[list[InlineKeyboardButton]] = []
@@ -1834,6 +1851,17 @@ def register_bot_handlers(
         kb_rows.append([InlineKeyboardButton(text="◀️ К чатам", callback_data=f"adm_u_{owner_id}_{1 if is_panel_admin(call.from_user.id, clone_owner_id) else 0}")])
 
         await show_menu_screen(target_bot, call, full_text, reply_markup=InlineKeyboardMarkup(inline_keyboard=kb_rows))
+
+        for m_type, f_id, s_clean, c_at in media_items_to_send:
+            m_caption = f"🕒 {html.escape(c_at)} | <b>{html.escape(s_clean)}</b> [{html.escape(m_type)}]"
+            await send_media_via_bot(
+                target_bot=target_bot,
+                chat_id=call.from_user.id,
+                media_type=m_type,
+                file_id=f_id,
+                caption=m_caption,
+            )
+
         await call.answer()
 
     @target_dp.callback_query(F.data.startswith("adm_ar_"))
