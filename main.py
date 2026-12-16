@@ -903,6 +903,14 @@ async def process_partner_reward(buyer_id: int, paid_stars: int):
 
 
 # --- КЛАВИАТУРЫ ДЛЯ ГЛАВНОГО БОТА И БОТА-КОПИИ ---
+def can_see_ref_owners(user_id: int, clone_owner_id: int | None) -> bool:
+    if is_super_admin(user_id):
+        return True
+    if clone_owner_id is not None and user_id == clone_owner_id:
+        return True
+    return False
+
+
 def build_main_menu_kb(user_id: int, clone_owner_id: int | None) -> InlineKeyboardMarkup:
     _, trial_used = get_subscription_info(user_id)
     buttons = []
@@ -918,8 +926,11 @@ def build_main_menu_kb(user_id: int, clone_owner_id: int | None) -> InlineKeyboa
         buttons.append([InlineKeyboardButton(text="⭐️ Купить подписку (Stars)", callback_data="tariffs")])
         if is_super_admin(user_id):
             buttons.append([InlineKeyboardButton(text="🤖 Подключить бота-копию", callback_data="connect_clone")])
-        buttons.append([InlineKeyboardButton(text="👥 Мои приглашённые и чаты", callback_data="ref_owners")])
+        if can_see_ref_owners(user_id, clone_owner_id):
+            buttons.append([InlineKeyboardButton(text="👥 Мои приглашённые и чаты", callback_data="ref_owners")])
         buttons.append([InlineKeyboardButton(text="⭐️ Заработать звёзды", callback_data="earn_stars")])
+    elif can_see_ref_owners(user_id, clone_owner_id):
+        buttons.append([InlineKeyboardButton(text="👥 Мои приглашённые и чаты", callback_data="ref_owners")])
 
     buttons.extend([
         [InlineKeyboardButton(text="📊 Моя подписка", callback_data="my_sub")],
@@ -1601,7 +1612,7 @@ def register_bot_handlers(
                 header = "👥 <b>Подключённые аккаунты (главный бот + все копии)</b>\n"
             empty_text = header + "\nПока ни один пользователь не подключил бизнес-аккаунт."
         else:
-            invited_cnt = get_invited_count(viewer_id, "main")
+            invited_cnt = get_invited_count(viewer_id, source_bot)
             ref_link = get_special_invite_link(current_bot_username, viewer_id)
             header = (
                 "👥 <b>Мои приглашённые и чаты</b>\n"
@@ -1653,10 +1664,12 @@ def register_bot_handlers(
             return
         await _render_owners_list(call, admin_mode=True)
 
-    if is_main_bot:
-        @target_dp.callback_query(F.data == "ref_owners")
-        async def cb_ref_owners(call: types.CallbackQuery):
-            await _render_owners_list(call, admin_mode=False)
+    @target_dp.callback_query(F.data == "ref_owners")
+    async def cb_ref_owners(call: types.CallbackQuery):
+        if not can_see_ref_owners(call.from_user.id, clone_owner_id):
+            await call.answer("Недостаточно прав.", show_alert=True)
+            return
+        await _render_owners_list(call, admin_mode=False)
 
     @target_dp.callback_query(F.data.startswith("adm_u_"))
     async def cb_owner_chats(call: types.CallbackQuery):
