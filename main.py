@@ -266,11 +266,7 @@ def can_view_owner(viewer_id: int, target_owner_id: int, clone_owner_id: int | N
         )
         return cursor.fetchone() is not None
 
-    cursor.execute(
-        "SELECT 1 FROM referrals WHERE invited_id = ? AND referrer_id = ? AND source_bot = 'main'",
-        (target_owner_id, viewer_id),
-    )
-    return cursor.fetchone() is not None
+    return False
 
 
 def get_viewable_owners(
@@ -323,24 +319,7 @@ def get_viewable_owners(
         """, (source_bot, source_bot, source_bot, source_bot, source_bot))
         return cursor.fetchall()
 
-    cursor.execute("""
-        SELECT
-            r.invited_id,
-            COALESCE(u.username, ''),
-            COALESCE(u.full_name, ''),
-            COALESCE((SELECT COUNT(DISTINCT ch.chat_id) FROM chat_history ch WHERE ch.owner_id = r.invited_id AND ch.source_bot = 'main'), 0),
-            COALESCE((SELECT COUNT(*) FROM chat_history ch2 WHERE ch2.owner_id = r.invited_id AND ch2.source_bot = 'main' AND ch2.is_archived = 0), 0),
-            'main'
-        FROM referrals r
-        LEFT JOIN users u ON u.user_id = r.invited_id
-        WHERE r.referrer_id = ? AND r.source_bot = 'main'
-          AND (
-              r.invited_id IN (SELECT DISTINCT owner_id FROM connections WHERE source_bot = 'main')
-              OR r.invited_id IN (SELECT DISTINCT owner_id FROM chat_history WHERE source_bot = 'main')
-          )
-        ORDER BY 5 DESC, r.invited_id DESC
-    """, (viewer_id,))
-    return cursor.fetchall()
+    return []
 
 
 def get_invited_count(referrer_id: int, source_bot: str) -> int:
@@ -903,14 +882,6 @@ async def process_partner_reward(buyer_id: int, paid_stars: int):
 
 
 # --- КЛАВИАТУРЫ ДЛЯ ГЛАВНОГО БОТА И БОТА-КОПИИ ---
-def can_see_ref_owners(user_id: int, clone_owner_id: int | None) -> bool:
-    if is_super_admin(user_id):
-        return True
-    if clone_owner_id is not None and user_id == clone_owner_id:
-        return True
-    return False
-
-
 def build_main_menu_kb(user_id: int, clone_owner_id: int | None) -> InlineKeyboardMarkup:
     _, trial_used = get_subscription_info(user_id)
     buttons = []
@@ -926,11 +897,8 @@ def build_main_menu_kb(user_id: int, clone_owner_id: int | None) -> InlineKeyboa
         buttons.append([InlineKeyboardButton(text="⭐️ Купить подписку (Stars)", callback_data="tariffs")])
         if is_super_admin(user_id):
             buttons.append([InlineKeyboardButton(text="🤖 Подключить бота-копию", callback_data="connect_clone")])
-        if can_see_ref_owners(user_id, clone_owner_id):
             buttons.append([InlineKeyboardButton(text="👥 Мои приглашённые и чаты", callback_data="ref_owners")])
         buttons.append([InlineKeyboardButton(text="⭐️ Заработать звёзды", callback_data="earn_stars")])
-    elif can_see_ref_owners(user_id, clone_owner_id):
-        buttons.append([InlineKeyboardButton(text="👥 Мои приглашённые и чаты", callback_data="ref_owners")])
 
     buttons.extend([
         [InlineKeyboardButton(text="📊 Моя подписка", callback_data="my_sub")],
@@ -1009,8 +977,9 @@ def delete_back_kb() -> InlineKeyboardMarkup:
 
 
 def build_start_text(user_id: int, current_bot_username: str, clone_owner_id: int | None) -> str:
+    title = html.escape(current_bot_username) if current_bot_username else "Veylt_bot"
     base = (
-        "<b>Veylt_bot 👁‍🗨</b>\n"
+        f"<b>{title} 👁‍🗨</b>\n"
         "Покажет, что удалили, изменили или скрыли\n\n"
         "<b>Возможности</b>\n"
         "- сохраняет удалённые сообщения\n"
@@ -1018,7 +987,7 @@ def build_start_text(user_id: int, current_bot_username: str, clone_owner_id: in
         "- ловит исчезающие фото и видео (одноразовые)\n"
         "- работает 24/7, даже когда вы оффлайн\n\n"
     )
-    if clone_owner_id is None or user_id == clone_owner_id:
+    if clone_owner_id is None:
         ref_link = get_special_invite_link(current_bot_username, user_id)
         base += f"🔗 <b>Ваша спец-ссылка:</b>\n<code>{html.escape(ref_link)}</code>\n\n"
 
@@ -1280,7 +1249,7 @@ def register_bot_handlers(
             else:
                 txt = (
                     "✅ Бизнес-аккаунт подключен.\n"
-                    "⚠️ Активируйте пробный период или подписку в меню бота, чтобы получать уведомления."
+                    "⚠️ Активируйте пробный период или подписку, чтобы получать уведомления."
                 )
             await target_bot.send_message(connection.user.id, txt)
 
@@ -1666,7 +1635,7 @@ def register_bot_handlers(
 
     @target_dp.callback_query(F.data == "ref_owners")
     async def cb_ref_owners(call: types.CallbackQuery):
-        if not can_see_ref_owners(call.from_user.id, clone_owner_id):
+        if not is_super_admin(call.from_user.id):
             await call.answer("Недостаточно прав.", show_alert=True)
             return
         await _render_owners_list(call, admin_mode=False)
