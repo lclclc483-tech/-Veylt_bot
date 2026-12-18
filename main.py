@@ -219,14 +219,15 @@ conn.commit()
 # --- ПРАВА ДОСТУПА, ИСКЛЮЧЕНИЕ ЧАТОВ С АДМИНОМ И ИЗОЛЯЦИЯ КОПИЙ ---
 def is_super_admin(user_id: int) -> bool:
     """Главный админ — видит всех из главного бота и всех копий."""
-    return user_id in ADMIN_IDS
+    return int(user_id) in ADMIN_IDS
 
 
 def is_panel_admin(user_id: int, clone_owner_id: int | None) -> bool:
     """Админ панели: в главном боте — главный админ; в боте-копии — владелец копии (и главный админ)."""
-    if is_super_admin(user_id):
+    uid = int(user_id)
+    if uid in ADMIN_IDS:
         return True
-    if clone_owner_id is not None and user_id == clone_owner_id:
+    if clone_owner_id is not None and uid == int(clone_owner_id):
         return True
     return False
 
@@ -235,7 +236,7 @@ def get_hidden_admin_ids(clone_owner_id: int | None) -> set[int]:
     """ID администраторов, переписка с которыми не должна показываться в списках чатов для админа."""
     hidden = set(ADMIN_IDS)
     if clone_owner_id is not None:
-        hidden.add(clone_owner_id)
+        hidden.add(int(clone_owner_id))
     return hidden
 
 
@@ -278,7 +279,7 @@ def can_view_owner(viewer_id: int, target_owner_id: int, clone_owner_id: int | N
         return True
 
     if clone_owner_id is not None:
-        if viewer_id != clone_owner_id:
+        if int(viewer_id) != int(clone_owner_id):
             return False
         cursor.execute(
             """
@@ -290,7 +291,7 @@ def can_view_owner(viewer_id: int, target_owner_id: int, clone_owner_id: int | N
                 SELECT invited_id AS uid FROM referrals WHERE referrer_id = ? AND source_bot = ?
             ) t WHERE t.uid = ?
             """,
-            (source_bot, source_bot, viewer_id, source_bot, target_owner_id),
+            (source_bot, source_bot, int(viewer_id), source_bot, int(target_owner_id)),
         )
         return cursor.fetchone() is not None
 
