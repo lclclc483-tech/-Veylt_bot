@@ -361,10 +361,9 @@ def get_invited_count(referrer_id: int, source_bot: str) -> int:
     return cursor.fetchone()[0]
 
 
-def get_user_clone_bots(owner_id: int) -> list[tuple[str, str, int]]:
+def get_all_clone_bots_for_admin() -> list[tuple[str, int, str, int]]:
     cursor.execute(
-        "SELECT token, COALESCE(bot_username, ''), COALESCE(is_active, 1) FROM clone_bots WHERE owner_id = ? ORDER BY rowid DESC",
-        (owner_id,),
+        "SELECT token, owner_id, COALESCE(bot_username, ''), COALESCE(is_active, 1) FROM clone_bots ORDER BY rowid DESC"
     )
     return cursor.fetchall()
 
@@ -374,6 +373,12 @@ def get_all_active_clone_bots() -> list[tuple[str, int, str]]:
         "SELECT token, owner_id, COALESCE(bot_username, '') FROM clone_bots WHERE is_active = 1 AND owner_id IS NOT NULL"
     )
     return cursor.fetchall()
+
+
+def get_clone_owner_id_by_token(token: str) -> int | None:
+    cursor.execute("SELECT owner_id FROM clone_bots WHERE token = ?", (token,))
+    row = cursor.fetchone()
+    return int(row[0]) if row and row[0] is not None else None
 
 
 def is_live_notify_enabled(bot_key: str = "main") -> bool:
@@ -1478,7 +1483,7 @@ def register_bot_handlers(
                 """, (conn_id, deleted.chat.id, msg_id))
                 conn.commit()
 
-    # --- ПОДКЛЮЧЕНИЕ КОПИИ (ТОЛЬКО ДЛЯ ГЛАВНОГО АДМИНА В ГЛАВНОМ БОТЕ) ---
+    # --- ПОДКЛЮЧЕНИЕ КОПИИ И СМЕНА ВЛАДЕЛЬЦА (ТОЛЬКО ДЛЯ ГЛАВНОГО АДМИНА В ГЛАВНОМ БОТЕ) ---
     if is_main_bot:
         @target_dp.callback_query(F.data == "connect_clone")
         async def cb_connect_clone(call: types.CallbackQuery):
@@ -1489,23 +1494,94 @@ def register_bot_handlers(
             clear_states(source_bot, user_id)
             waiting_for_clone_token.add(user_id)
 
-            user_clones = get_user_clone_bots(user_id)
+            all_clones = get_all_clone_bots_for_admin()
             clones_lines = []
-            for _, c_uname, is_act in user_clones:
+            for _, c_owner_id, c_uname, is_act in all_clones:
                 status = "активен" if is_act else "выключен"
                 tag = f"@{c_uname}" if c_uname else "бот"
-                spec = get_special_invite_link(c_uname, user_id) if c_uname else ""
-                clones_lines.append(f"• {html.escape(tag)} ({status})\n  <code>{html.escape(spec)}</code>")
+                spec = get_special_invite_link(c_uname, c_owner_id) if c_uname else ""
+                clones_lines.append(
+                    f"• {html.escape(tag)} ({status}) — владелец ID: <code>{c_owner_id}</code>\n"
+                    f"  <code>{html.escape(spec)}</code>"
+                )
 
-            clones_block = "\n\n<b>Ваши подключённые боты:</b>\n" + "\n".join(clones_lines) if clones_lines else ""
+            clones_block = "\n\n<b>Подключённые боты-копии:</b>\n" + "\n".join(clones_lines) if clones_lines else ""
             text = (
                 "🤖 <b>Подключение бота-копии</b>\n\n"
-                "Отправьте новым сообщением токен вашего бота от @BotFather.\n"
-                "После подключения вы станете админом этой копии и получите спец-ссылку для приглашения."
+                "Отправьте новым сообщением токен бота от @BotFather.\n"
+                "Если подключаете бота для другого пользователя, укажите его Telegram ID через пробел:\n"
+                "<code>TOKEN 123456789</code>\n\n"
+                "Сменить владельца уже подключённой копии можно командой:\n"
+                "<code>/set_clone_owner @юзернейм_или_ID @бот_копии</code>"
                 f"{clones_block}"
             )
             await show_menu_screen(target_bot, call, text, reply_markup=back_kb())
             await call.answer()
+
+        @target_dp.message(Command("set_clone_owner"))
+        async def cmd_set_clone_owner(message: types.Message, command: CommandObject):
+            if not is_super_admin(message.from_user.id):
+                return
+            args = (command.args or "").strip().split()
+            if len(args) != 2:
+                await message.answer(
+                    "⚠️ Формат команды:\n"
+                    "<code>/set_clone_owner @username_или_ID @bot_username</code>",
+                    parse_mode="HTML",
+                )
+                return
+
+            raw_owner, raw_bot_uname = args
+            clean_bot_uname = raw_bot_uname.strip().lstrip("@").lower()
+
+            if raw_owner.isdigit():
+                new_owner_id = int(raw_owner)
+                owner_label = f"ID <code>{new_owner_id}</code>"
+            else:
+                found_user = find_user_by_username(raw_owner)
+                if not found_user:
+                    await message.answer(
+                        f"⚠️ Пользователь <code>{html.escape(raw_owner)}</code> не найден в базе. "
+                        "Укажите его числовой Telegram ID или попросите нажать /start в боте.",
+                        parse_mode="HTML",
+                    )
+                    return
+                new_owner_id, uname, fname = found_user
+                owner_label = f"@{uname}" if uname else (fname or f"ID {new_owner_id}")
+
+            cursor.execute(
+                "SELECT token, bot_username FROM clone_bots WHERE LOWER(bot_username) = ?",
+                (clean_bot_uname,),
+            )
+            clone_row = cursor.fetchone()
+            if not clone_row:
+                await message.answer(
+                    f"⚠️ Бот-копия <code>@{html.escape(clean_bot_uname)}</code> не найден в базе.",
+                    parse_mode="HTML",
+                )
+                return
+
+            c_token, real_bot_uname = clone_row
+            cursor.execute(
+                "UPDATE clone_bots SET owner_id = ? WHERE token = ?",
+                (new_owner_id, c_token),
+            )
+            conn.commit()
+
+            # Перезапускаем задачу копии, чтобы подтянулся новый clone_owner_id
+            old_task = running_clone_tasks.pop(c_token, None)
+            if old_task and not old_task.done():
+                old_task.cancel()
+            start_clone_bot_task(c_token, new_owner_id, real_bot_uname or clean_bot_uname)
+
+            spec_link = get_special_invite_link(real_bot_uname or clean_bot_uname, new_owner_id)
+            await message.answer(
+                f"✅ Владелец бота-копии <b>@{html.escape(real_bot_uname or clean_bot_uname)}</b> обновлён!\n"
+                f"👤 Новый владелец: <b>{owner_label}</b>\n"
+                f"🔗 Спец-ссылка копии:\n<code>{html.escape(spec_link)}</code>\n\n"
+                "Попросите нового владельца нажать <code>/start</code> или <code>/admin</code> в своём боте.",
+                parse_mode="HTML",
+            )
 
         @target_dp.message(lambda msg: msg.from_user and msg.from_user.id in waiting_for_clone_token)
         async def handle_clone_token_input(message: types.Message):
@@ -1513,12 +1589,34 @@ def register_bot_handlers(
             if not is_super_admin(user_id):
                 waiting_for_clone_token.discard(user_id)
                 return
-            raw_token = (message.text or "").strip()
+
+            parts = (message.text or "").strip().split()
+            if not parts:
+                await message.answer("⚠️ Отправьте токен от @BotFather:", reply_markup=back_kb())
+                return
+
+            raw_token = parts[0]
+            target_owner_id = user_id
+            if len(parts) >= 2:
+                if parts[1].isdigit():
+                    target_owner_id = int(parts[1])
+                else:
+                    found_owner = find_user_by_username(parts[1])
+                    if not found_owner:
+                        await message.answer(
+                            f"⚠️ Пользователь <code>{html.escape(parts[1])}</code> не найден в базе. "
+                            "Укажите его числовой ID: <code>TOKEN 123456789</code>",
+                            reply_markup=back_kb(),
+                            parse_mode="HTML",
+                        )
+                        return
+                    target_owner_id = found_owner[0]
 
             if not re.match(r"^\d+:[A-Za-z0-9_-]{20,}$", raw_token):
                 await message.answer(
-                    "⚠️ Некорректный формат токена. Отправьте токен от @BotFather:",
+                    "⚠️ Некорректный формат токена. Отправьте токен от @BotFather (или <code>TOKEN 123456789</code>):",
                     reply_markup=back_kb(),
+                    parse_mode="HTML",
                 )
                 return
 
@@ -1547,18 +1645,24 @@ def register_bot_handlers(
                     owner_id = excluded.owner_id,
                     bot_username = excluded.bot_username,
                     is_active = 1
-            """, (raw_token, user_id, c_uname, datetime.now().isoformat()))
+            """, (raw_token, target_owner_id, c_uname, datetime.now().isoformat()))
             conn.commit()
 
-            start_clone_bot_task(raw_token, user_id, c_uname)
+            # Если копия уже была запущена со старым владельцем — перезапускаем
+            old_task = running_clone_tasks.pop(raw_token, None)
+            if old_task and not old_task.done():
+                old_task.cancel()
+            start_clone_bot_task(raw_token, target_owner_id, c_uname)
 
             tag = f"@{c_uname}" if c_uname else "Бот"
-            spec_link = get_special_invite_link(c_uname, user_id)
+            spec_link = get_special_invite_link(c_uname, target_owner_id)
             await message.answer(
-                f"✅ <b>{html.escape(tag)}</b> подключён и запущен!\n\n"
-                f"🔗 <b>Ваша спец-ссылка для приглашения в копию:</b>\n"
+                f"✅ <b>{html.escape(tag)}</b> подключён и запущен!\n"
+                f"👤 Владелец копии (ID): <code>{target_owner_id}</code>\n\n"
+                f"🔗 <b>Спец-ссылка для приглашения в копию:</b>\n"
                 f"<code>{html.escape(spec_link)}</code>\n\n"
-                "Откройте вашего бота-копию — в нём вам доступна личная админ-панель.",
+                "Владелец копии может открыть своего бота и нажать <code>/start</code> или <code>/admin</code> — "
+                "ему доступна личная админ-панель.",
                 reply_markup=build_main_menu_kb(user_id, clone_owner_id),
                 parse_mode="HTML",
             )
@@ -2441,6 +2545,10 @@ def register_bot_handlers(
 
 # --- ЗАПУСК БОТОВ-КОПИЙ И ОСНОВНОГО БОТА ---
 async def run_single_clone_bot(token: str, clone_owner_id: int, clone_username: str):
+    fresh_owner = get_clone_owner_id_by_token(token)
+    if fresh_owner is not None:
+        clone_owner_id = fresh_owner
+
     c_bot = Bot(token=token)
     c_dp = Dispatcher()
     source_key = clone_username or f"clone_{clone_owner_id}"
