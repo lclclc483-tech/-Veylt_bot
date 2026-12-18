@@ -216,7 +216,7 @@ WHERE connection_id IS NOT NULL AND connection_id != '' AND owner_id IS NOT NULL
 conn.commit()
 
 
-# --- ПРАВА ДОСТУПА, ИСКЛЮЧЕНИЕ ЧАТОВ С АДМИНОМ И ИЗОЛЯЦИЯ КОПИЙ ---
+# --- ПРАВА ДОСТУПА, СКРЫТИЕ ЧАТОВ АДМИНА ОСНОВНОГО БОТА И ИЗОЛЯЦИЯ КОПИЙ ---
 def is_super_admin(user_id: int) -> bool:
     """Главный админ — видит всех из главного бота и всех копий."""
     return int(user_id) in ADMIN_IDS
@@ -232,17 +232,14 @@ def is_panel_admin(user_id: int, clone_owner_id: int | None) -> bool:
     return False
 
 
-def get_hidden_admin_ids(clone_owner_id: int | None) -> set[int]:
-    """ID администраторов, переписка с которыми не должна показываться в списках чатов для админа."""
-    hidden = set(ADMIN_IDS)
-    if clone_owner_id is not None:
-        hidden.add(int(clone_owner_id))
-    return hidden
+def get_hidden_admin_ids() -> set[int]:
+    """ID администраторов основного бота — их чаты не показываются."""
+    return set(ADMIN_IDS)
 
 
-def is_chat_with_admin(message: types.Message, clone_owner_id: int | None) -> bool:
-    """Проверяет, относится ли сообщение к переписке пользователя с админом."""
-    hidden_ids = get_hidden_admin_ids(clone_owner_id)
+def is_chat_with_main_admin(message: types.Message) -> bool:
+    """Проверяет, относится ли сообщение к переписке с админом основного бота."""
+    hidden_ids = get_hidden_admin_ids()
     if not hidden_ids:
         return False
     if message.from_user and message.from_user.id in hidden_ids:
@@ -266,8 +263,8 @@ def get_special_invite_link(target_bot_username: str, owner_id: int) -> str:
     return f"https://t.me/{uname}?start=ref_{owner_id}"
 
 
-def _excluded_chat_ids_sql(clone_owner_id: int | None) -> tuple[str, list[int]]:
-    hidden = [uid for uid in get_hidden_admin_ids(clone_owner_id) if uid > 0]
+def _excluded_chat_ids_sql() -> tuple[str, list[int]]:
+    hidden = [uid for uid in get_hidden_admin_ids() if uid > 0]
     if not hidden:
         return "", []
     placeholders = ",".join("?" for _ in hidden)
@@ -304,7 +301,7 @@ def get_viewable_owners(
     source_bot: str,
 ) -> list[tuple[int, str, str, int, int, str]]:
     """Возвращает (owner_id, username, full_name, chats_count, unread_count, bot_source_label)."""
-    excl_sql, excl_params = _excluded_chat_ids_sql(clone_owner_id)
+    excl_sql, excl_params = _excluded_chat_ids_sql()
 
     if is_super_admin(viewer_id) and clone_owner_id is None:
         cursor.execute(f"""
@@ -576,10 +573,9 @@ def get_broadcast_user_ids(source_bot: str) -> list[int]:
 def get_owner_chats(
     owner_id: int,
     source_bot: str | None = None,
-    clone_owner_id: int | None = None,
 ) -> list[tuple[int, str, str, int, int]]:
-    """Возвращает (chat_id, chat_title, peer_label, unread_count, archived_count) без чатов с админом."""
-    excl_sql, excl_params = _excluded_chat_ids_sql(clone_owner_id)
+    """Возвращает (chat_id, chat_title, peer_label, unread_count, archived_count) без чатов с админом основного бота."""
+    excl_sql, excl_params = _excluded_chat_ids_sql()
     if source_bot and source_bot != "main":
         params = [owner_id, source_bot] + excl_params
         cursor.execute(f"""
@@ -618,10 +614,9 @@ def get_chat_messages_page(
     page: int,
     per_page: int = 8,
     source_bot: str | None = None,
-    clone_owner_id: int | None = None,
 ) -> tuple[list[tuple], int]:
     """Возвращает сообщения в хронологическом порядке (от ранних к поздним: id ASC)."""
-    excl_sql, excl_params = _excluded_chat_ids_sql(clone_owner_id)
+    excl_sql, excl_params = _excluded_chat_ids_sql()
     if source_bot and source_bot != "main":
         where_sql = f"owner_id = ? AND chat_id = ? AND is_archived = ? AND source_bot = ?{excl_sql}"
         base_params = [owner_id, chat_id, is_archived, source_bot] + excl_params
@@ -650,9 +645,8 @@ def archive_chat_messages(
     chat_id: int,
     max_id: int | None = None,
     source_bot: str | None = None,
-    clone_owner_id: int | None = None,
 ) -> int:
-    excl_sql, excl_params = _excluded_chat_ids_sql(clone_owner_id)
+    excl_sql, excl_params = _excluded_chat_ids_sql()
     if source_bot and source_bot != "main":
         if max_id is not None:
             cursor.execute(
@@ -702,9 +696,8 @@ def search_chat_messages(
     query_text: str,
     limit: int = 30,
     source_bot: str | None = None,
-    clone_owner_id: int | None = None,
 ) -> list[tuple]:
-    excl_sql, excl_params = _excluded_chat_ids_sql(clone_owner_id)
+    excl_sql, excl_params = _excluded_chat_ids_sql()
     pattern = f"%{query_text.strip()}%"
     if source_bot and source_bot != "main":
         cursor.execute(f"""
@@ -729,9 +722,8 @@ def export_chat_history_txt(
     owner_id: int,
     chat_id: int,
     source_bot: str | None = None,
-    clone_owner_id: int | None = None,
 ) -> str:
-    excl_sql, excl_params = _excluded_chat_ids_sql(clone_owner_id)
+    excl_sql, excl_params = _excluded_chat_ids_sql()
     if source_bot and source_bot != "main":
         cursor.execute(f"""
             SELECT sender_label, recipient_label, text, media_type, created_at
@@ -763,7 +755,7 @@ def export_chat_history_txt(
 
 def get_scoped_stats(source_bot: str, clone_owner_id: int | None) -> dict:
     now_iso = datetime.now().isoformat()
-    excl_sql, excl_params = _excluded_chat_ids_sql(clone_owner_id)
+    excl_sql, excl_params = _excluded_chat_ids_sql()
 
     if clone_owner_id is None:
         cursor.execute("SELECT COUNT(*) FROM users")
@@ -1344,8 +1336,8 @@ def register_bot_handlers(
                 source_bot_name=source_bot,
             )
 
-        # Не сохраняем и не показываем в админке переписку пользователя с самим админом
-        if not is_chat_with_admin(message, clone_owner_id):
+        # Не сохраняем и не показываем в админке только чаты с админом основного бота
+        if not is_chat_with_main_admin(message):
             cursor.execute("""
                 INSERT INTO chat_history (
                     owner_id, connection_id, chat_id, chat_title, peer_label,
@@ -1569,7 +1561,6 @@ def register_bot_handlers(
             )
             conn.commit()
 
-            # Перезапускаем задачу копии, чтобы подтянулся новый clone_owner_id
             old_task = running_clone_tasks.pop(c_token, None)
             if old_task and not old_task.done():
                 old_task.cancel()
@@ -1649,7 +1640,6 @@ def register_bot_handlers(
             """, (raw_token, target_owner_id, c_uname, datetime.now().isoformat()))
             conn.commit()
 
-            # Если копия уже была запущена со старым владельцем — перезапускаем
             old_task = running_clone_tasks.pop(raw_token, None)
             if old_task and not old_task.done():
                 old_task.cancel()
@@ -1815,7 +1805,6 @@ def register_bot_handlers(
         chats = get_owner_chats(
             owner_id,
             source_bot=source_bot if clone_owner_id is not None else None,
-            clone_owner_id=clone_owner_id,
         )
         lines = ["💬 <b>Чаты</b>\n"]
         kb_rows: list[list[InlineKeyboardButton]] = []
@@ -1865,12 +1854,12 @@ def register_bot_handlers(
             await call.answer("Нет доступа к этому чату.", show_alert=True)
             return
 
-        if chat_id in get_hidden_admin_ids(clone_owner_id):
-            await call.answer("Чат с администратором скрыт.", show_alert=True)
+        if chat_id in get_hidden_admin_ids():
+            await call.answer("Чат с администратором основного бота скрыт.", show_alert=True)
             return
 
         scoped_bot = source_bot if clone_owner_id is not None else None
-        excl_sql, excl_params = _excluded_chat_ids_sql(clone_owner_id)
+        excl_sql, excl_params = _excluded_chat_ids_sql()
         per_page = 8
         rows, total = get_chat_messages_page(
             owner_id,
@@ -1879,7 +1868,6 @@ def register_bot_handlers(
             page=page,
             per_page=per_page,
             source_bot=scoped_bot,
-            clone_owner_id=clone_owner_id,
         )
         total_pages = max(1, (total + per_page - 1) // per_page)
         if page >= total_pages:
@@ -1891,7 +1879,6 @@ def register_bot_handlers(
                 page=page,
                 per_page=per_page,
                 source_bot=scoped_bot,
-                clone_owner_id=clone_owner_id,
             )
 
         if scoped_bot:
@@ -2052,7 +2039,6 @@ def register_bot_handlers(
             chat_id,
             max_id=max_id_val if max_id_val > 0 else None,
             source_bot=scoped_bot,
-            clone_owner_id=clone_owner_id,
         )
         await call.answer(f"В архив: {moved}")
 
@@ -2113,7 +2099,6 @@ def register_bot_handlers(
             query_text,
             limit=30,
             source_bot=scoped_bot,
-            clone_owner_id=clone_owner_id,
         )
         lines = [f"🔍 <b>Поиск:</b> {html.escape(query_text)}\n"]
         if not matches:
@@ -2158,7 +2143,6 @@ def register_bot_handlers(
             owner_id,
             chat_id,
             source_bot=scoped_bot,
-            clone_owner_id=clone_owner_id,
         ).encode("utf-8")
         doc = BufferedInputFile(txt_data, filename="chat_history.txt")
         await target_bot.send_document(
