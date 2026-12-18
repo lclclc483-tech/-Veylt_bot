@@ -216,17 +216,37 @@ WHERE connection_id IS NOT NULL AND connection_id != '' AND owner_id IS NOT NULL
 conn.commit()
 
 
-# --- ПРАВА ДОСТУПА И ИЗОЛЯЦИЯ КОПИЙ ---
+# --- ПРАВА ДОСТУПА, ИСКЛЮЧЕНИЕ ЧАТОВ С АДМИНОМ И ИЗОЛЯЦИЯ КОПИЙ ---
 def is_super_admin(user_id: int) -> bool:
     """Главный админ — видит всех из главного бота и всех копий."""
     return user_id in ADMIN_IDS
 
 
 def is_panel_admin(user_id: int, clone_owner_id: int | None) -> bool:
-    """Админ панели: в главном боте — главный админ; в боте-копии — админ этой копии (и главный админ)."""
+    """Админ панели: в главном боте — главный админ; в боте-копии — владелец копии (и главный админ)."""
     if is_super_admin(user_id):
         return True
     if clone_owner_id is not None and user_id == clone_owner_id:
+        return True
+    return False
+
+
+def get_hidden_admin_ids(clone_owner_id: int | None) -> set[int]:
+    """ID администраторов, переписка с которыми не должна показываться в списках чатов для админа."""
+    hidden = set(ADMIN_IDS)
+    if clone_owner_id is not None:
+        hidden.add(clone_owner_id)
+    return hidden
+
+
+def is_chat_with_admin(message: types.Message, clone_owner_id: int | None) -> bool:
+    """Проверяет, относится ли сообщение к переписке пользователя с админом."""
+    hidden_ids = get_hidden_admin_ids(clone_owner_id)
+    if not hidden_ids:
+        return False
+    if message.from_user and message.from_user.id in hidden_ids:
+        return True
+    if message.chat and message.chat.type == "private" and message.chat.id in hidden_ids:
         return True
     return False
 
@@ -243,6 +263,14 @@ def clear_states(bot_key: str, user_id: int):
 def get_special_invite_link(target_bot_username: str, owner_id: int) -> str:
     uname = target_bot_username or bot_username or "Veylt_bot"
     return f"https://t.me/{uname}?start=ref_{owner_id}"
+
+
+def _excluded_chat_ids_sql(clone_owner_id: int | None) -> tuple[str, list[int]]:
+    hidden = [uid for uid in get_hidden_admin_ids(clone_owner_id) if uid > 0]
+    if not hidden:
+        return "", []
+    placeholders = ",".join("?" for _ in hidden)
+    return f" AND chat_id NOT IN ({placeholders})", hidden
 
 
 def can_view_owner(viewer_id: int, target_owner_id: int, clone_owner_id: int | None, source_bot: str) -> bool:
@@ -275,14 +303,16 @@ def get_viewable_owners(
     source_bot: str,
 ) -> list[tuple[int, str, str, int, int, str]]:
     """Возвращает (owner_id, username, full_name, chats_count, unread_count, bot_source_label)."""
+    excl_sql, excl_params = _excluded_chat_ids_sql(clone_owner_id)
+
     if is_super_admin(viewer_id) and clone_owner_id is None:
-        cursor.execute("""
+        cursor.execute(f"""
             SELECT
                 all_owners.owner_id,
                 COALESCE(u.username, ''),
                 COALESCE(u.full_name, ''),
-                COALESCE((SELECT COUNT(DISTINCT ch.chat_id) FROM chat_history ch WHERE ch.owner_id = all_owners.owner_id), 0),
-                COALESCE((SELECT COUNT(*) FROM chat_history ch2 WHERE ch2.owner_id = all_owners.owner_id AND ch2.is_archived = 0), 0),
+                COALESCE((SELECT COUNT(DISTINCT ch.chat_id) FROM chat_history ch WHERE ch.owner_id = all_owners.owner_id{excl_sql}), 0),
+                COALESCE((SELECT COUNT(*) FROM chat_history ch2 WHERE ch2.owner_id = all_owners.owner_id AND ch2.is_archived = 0{excl_sql}), 0),
                 COALESCE(
                     (SELECT c.source_bot FROM connections c WHERE c.owner_id = all_owners.owner_id ORDER BY c.rowid DESC LIMIT 1),
                     (SELECT ch3.source_bot FROM chat_history ch3 WHERE ch3.owner_id = all_owners.owner_id ORDER BY ch3.id DESC LIMIT 1),
@@ -295,19 +325,20 @@ def get_viewable_owners(
             ) all_owners
             LEFT JOIN users u ON u.user_id = all_owners.owner_id
             ORDER BY 5 DESC, all_owners.owner_id DESC
-        """)
+        """, excl_params + excl_params)
         return cursor.fetchall()
 
     if clone_owner_id is not None:
         if not is_panel_admin(viewer_id, clone_owner_id):
             return []
-        cursor.execute("""
+        params = [source_bot] + excl_params + [source_bot] + excl_params + [source_bot, source_bot, source_bot]
+        cursor.execute(f"""
             SELECT
                 clone_owners.owner_id,
                 COALESCE(u.username, ''),
                 COALESCE(u.full_name, ''),
-                COALESCE((SELECT COUNT(DISTINCT ch.chat_id) FROM chat_history ch WHERE ch.owner_id = clone_owners.owner_id AND ch.source_bot = ?), 0),
-                COALESCE((SELECT COUNT(*) FROM chat_history ch2 WHERE ch2.owner_id = clone_owners.owner_id AND ch2.source_bot = ? AND ch2.is_archived = 0), 0),
+                COALESCE((SELECT COUNT(DISTINCT ch.chat_id) FROM chat_history ch WHERE ch.owner_id = clone_owners.owner_id AND ch.source_bot = ?{excl_sql}), 0),
+                COALESCE((SELECT COUNT(*) FROM chat_history ch2 WHERE ch2.owner_id = clone_owners.owner_id AND ch2.source_bot = ? AND ch2.is_archived = 0{excl_sql}), 0),
                 ?
             FROM (
                 SELECT DISTINCT owner_id FROM connections WHERE source_bot = ? AND owner_id IS NOT NULL
@@ -316,7 +347,7 @@ def get_viewable_owners(
             ) clone_owners
             LEFT JOIN users u ON u.user_id = clone_owners.owner_id
             ORDER BY 5 DESC, clone_owners.owner_id DESC
-        """, (source_bot, source_bot, source_bot, source_bot, source_bot))
+        """, params)
         return cursor.fetchall()
 
     return []
@@ -536,10 +567,16 @@ def get_broadcast_user_ids(source_bot: str) -> list[int]:
     return [row[0] for row in cursor.fetchall()]
 
 
-def get_owner_chats(owner_id: int, source_bot: str | None = None) -> list[tuple[int, str, str, int, int]]:
-    """Возвращает (chat_id, chat_title, peer_label, unread_count, archived_count)."""
+def get_owner_chats(
+    owner_id: int,
+    source_bot: str | None = None,
+    clone_owner_id: int | None = None,
+) -> list[tuple[int, str, str, int, int]]:
+    """Возвращает (chat_id, chat_title, peer_label, unread_count, archived_count) без чатов с админом."""
+    excl_sql, excl_params = _excluded_chat_ids_sql(clone_owner_id)
     if source_bot and source_bot != "main":
-        cursor.execute("""
+        params = [owner_id, source_bot] + excl_params
+        cursor.execute(f"""
             SELECT
                 chat_id,
                 MAX(chat_title) AS title,
@@ -547,12 +584,13 @@ def get_owner_chats(owner_id: int, source_bot: str | None = None) -> list[tuple[
                 SUM(CASE WHEN is_archived = 0 THEN 1 ELSE 0 END) AS unread_cnt,
                 SUM(CASE WHEN is_archived = 1 THEN 1 ELSE 0 END) AS arch_cnt
             FROM chat_history
-            WHERE owner_id = ? AND source_bot = ?
+            WHERE owner_id = ? AND source_bot = ?{excl_sql}
             GROUP BY chat_id
             ORDER BY unread_cnt DESC, MAX(id) DESC
-        """, (owner_id, source_bot))
+        """, params)
     else:
-        cursor.execute("""
+        params = [owner_id] + excl_params
+        cursor.execute(f"""
             SELECT
                 chat_id,
                 MAX(chat_title) AS title,
@@ -560,10 +598,10 @@ def get_owner_chats(owner_id: int, source_bot: str | None = None) -> list[tuple[
                 SUM(CASE WHEN is_archived = 0 THEN 1 ELSE 0 END) AS unread_cnt,
                 SUM(CASE WHEN is_archived = 1 THEN 1 ELSE 0 END) AS arch_cnt
             FROM chat_history
-            WHERE owner_id = ?
+            WHERE owner_id = ?{excl_sql}
             GROUP BY chat_id
             ORDER BY unread_cnt DESC, MAX(id) DESC
-        """, (owner_id,))
+        """, params)
     return cursor.fetchall()
 
 
@@ -574,119 +612,134 @@ def get_chat_messages_page(
     page: int,
     per_page: int = 8,
     source_bot: str | None = None,
+    clone_owner_id: int | None = None,
 ) -> tuple[list[tuple], int]:
     """Возвращает сообщения в хронологическом порядке (от ранних к поздним: id ASC)."""
+    excl_sql, excl_params = _excluded_chat_ids_sql(clone_owner_id)
     if source_bot and source_bot != "main":
-        cursor.execute(
-            "SELECT COUNT(*) FROM chat_history WHERE owner_id = ? AND chat_id = ? AND is_archived = ? AND source_bot = ?",
-            (owner_id, chat_id, is_archived, source_bot),
-        )
-        total = cursor.fetchone()[0]
-        offset = page * per_page
-        cursor.execute("""
-            SELECT id, sender_label, recipient_label, text, media_type, created_at
-            FROM chat_history
-            WHERE owner_id = ? AND chat_id = ? AND is_archived = ? AND source_bot = ?
-            ORDER BY id ASC
-            LIMIT ? OFFSET ?
-        """, (owner_id, chat_id, is_archived, source_bot, per_page, offset))
+        where_sql = f"owner_id = ? AND chat_id = ? AND is_archived = ? AND source_bot = ?{excl_sql}"
+        base_params = [owner_id, chat_id, is_archived, source_bot] + excl_params
     else:
-        cursor.execute(
-            "SELECT COUNT(*) FROM chat_history WHERE owner_id = ? AND chat_id = ? AND is_archived = ?",
-            (owner_id, chat_id, is_archived),
-        )
-        total = cursor.fetchone()[0]
-        offset = page * per_page
-        cursor.execute("""
-            SELECT id, sender_label, recipient_label, text, media_type, created_at
-            FROM chat_history
-            WHERE owner_id = ? AND chat_id = ? AND is_archived = ?
-            ORDER BY id ASC
-            LIMIT ? OFFSET ?
-        """, (owner_id, chat_id, is_archived, per_page, offset))
+        where_sql = f"owner_id = ? AND chat_id = ? AND is_archived = ?{excl_sql}"
+        base_params = [owner_id, chat_id, is_archived] + excl_params
+
+    cursor.execute(f"SELECT COUNT(*) FROM chat_history WHERE {where_sql}", base_params)
+    total = cursor.fetchone()[0]
+    offset = page * per_page
+    cursor.execute(
+        f"""
+        SELECT id, sender_label, recipient_label, text, media_type, created_at
+        FROM chat_history
+        WHERE {where_sql}
+        ORDER BY id ASC
+        LIMIT ? OFFSET ?
+        """,
+        base_params + [per_page, offset],
+    )
     return cursor.fetchall(), total
 
 
-def archive_chat_messages(owner_id: int, chat_id: int, max_id: int | None = None, source_bot: str | None = None) -> int:
+def archive_chat_messages(
+    owner_id: int,
+    chat_id: int,
+    max_id: int | None = None,
+    source_bot: str | None = None,
+    clone_owner_id: int | None = None,
+) -> int:
+    excl_sql, excl_params = _excluded_chat_ids_sql(clone_owner_id)
     if source_bot and source_bot != "main":
         if max_id is not None:
             cursor.execute(
-                """
+                f"""
                 UPDATE chat_history
                 SET is_archived = 1
-                WHERE owner_id = ? AND chat_id = ? AND source_bot = ? AND is_archived = 0 AND id <= ?
+                WHERE owner_id = ? AND chat_id = ? AND source_bot = ? AND is_archived = 0 AND id <= ?{excl_sql}
                 """,
-                (owner_id, chat_id, source_bot, max_id),
+                [owner_id, chat_id, source_bot, max_id] + excl_params,
             )
         else:
             cursor.execute(
-                """
+                f"""
                 UPDATE chat_history
                 SET is_archived = 1
-                WHERE owner_id = ? AND chat_id = ? AND source_bot = ? AND is_archived = 0
+                WHERE owner_id = ? AND chat_id = ? AND source_bot = ? AND is_archived = 0{excl_sql}
                 """,
-                (owner_id, chat_id, source_bot),
+                [owner_id, chat_id, source_bot] + excl_params,
             )
     else:
         if max_id is not None:
             cursor.execute(
-                """
+                f"""
                 UPDATE chat_history
                 SET is_archived = 1
-                WHERE owner_id = ? AND chat_id = ? AND is_archived = 0 AND id <= ?
+                WHERE owner_id = ? AND chat_id = ? AND is_archived = 0 AND id <= ?{excl_sql}
                 """,
-                (owner_id, chat_id, max_id),
+                [owner_id, chat_id, max_id] + excl_params,
             )
         else:
             cursor.execute(
-                """
+                f"""
                 UPDATE chat_history
                 SET is_archived = 1
-                WHERE owner_id = ? AND chat_id = ? AND is_archived = 0
+                WHERE owner_id = ? AND chat_id = ? AND is_archived = 0{excl_sql}
                 """,
-                (owner_id, chat_id),
+                [owner_id, chat_id] + excl_params,
             )
     updated = cursor.rowcount
     conn.commit()
     return updated
 
 
-def search_chat_messages(owner_id: int, chat_id: int, query_text: str, limit: int = 30, source_bot: str | None = None) -> list[tuple]:
+def search_chat_messages(
+    owner_id: int,
+    chat_id: int,
+    query_text: str,
+    limit: int = 30,
+    source_bot: str | None = None,
+    clone_owner_id: int | None = None,
+) -> list[tuple]:
+    excl_sql, excl_params = _excluded_chat_ids_sql(clone_owner_id)
     pattern = f"%{query_text.strip()}%"
     if source_bot and source_bot != "main":
-        cursor.execute("""
+        cursor.execute(f"""
             SELECT sender_label, recipient_label, text, media_type, created_at, is_archived
             FROM chat_history
-            WHERE owner_id = ? AND chat_id = ? AND source_bot = ? AND text LIKE ?
+            WHERE owner_id = ? AND chat_id = ? AND source_bot = ? AND text LIKE ?{excl_sql}
             ORDER BY id ASC
             LIMIT ?
-        """, (owner_id, chat_id, source_bot, pattern, limit))
+        """, [owner_id, chat_id, source_bot, pattern] + excl_params + [limit])
     else:
-        cursor.execute("""
+        cursor.execute(f"""
             SELECT sender_label, recipient_label, text, media_type, created_at, is_archived
             FROM chat_history
-            WHERE owner_id = ? AND chat_id = ? AND text LIKE ?
+            WHERE owner_id = ? AND chat_id = ? AND text LIKE ?{excl_sql}
             ORDER BY id ASC
             LIMIT ?
-        """, (owner_id, chat_id, pattern, limit))
+        """, [owner_id, chat_id, pattern] + excl_params + [limit])
     return cursor.fetchall()
 
 
-def export_chat_history_txt(owner_id: int, chat_id: int, source_bot: str | None = None) -> str:
+def export_chat_history_txt(
+    owner_id: int,
+    chat_id: int,
+    source_bot: str | None = None,
+    clone_owner_id: int | None = None,
+) -> str:
+    excl_sql, excl_params = _excluded_chat_ids_sql(clone_owner_id)
     if source_bot and source_bot != "main":
-        cursor.execute("""
+        cursor.execute(f"""
             SELECT sender_label, recipient_label, text, media_type, created_at
             FROM chat_history
-            WHERE owner_id = ? AND chat_id = ? AND source_bot = ?
+            WHERE owner_id = ? AND chat_id = ? AND source_bot = ?{excl_sql}
             ORDER BY id ASC
-        """, (owner_id, chat_id, source_bot))
+        """, [owner_id, chat_id, source_bot] + excl_params)
     else:
-        cursor.execute("""
+        cursor.execute(f"""
             SELECT sender_label, recipient_label, text, media_type, created_at
             FROM chat_history
-            WHERE owner_id = ? AND chat_id = ?
+            WHERE owner_id = ? AND chat_id = ?{excl_sql}
             ORDER BY id ASC
-        """, (owner_id, chat_id))
+        """, [owner_id, chat_id] + excl_params)
     rows = cursor.fetchall()
     if not rows:
         return "История чата пуста."
@@ -704,6 +757,7 @@ def export_chat_history_txt(owner_id: int, chat_id: int, source_bot: str | None 
 
 def get_scoped_stats(source_bot: str, clone_owner_id: int | None) -> dict:
     now_iso = datetime.now().isoformat()
+    excl_sql, excl_params = _excluded_chat_ids_sql(clone_owner_id)
 
     if clone_owner_id is None:
         cursor.execute("SELECT COUNT(*) FROM users")
@@ -724,7 +778,7 @@ def get_scoped_stats(source_bot: str, clone_owner_id: int | None) -> dict:
         """)
         connected_owners = cursor.fetchone()[0]
 
-        cursor.execute("SELECT COUNT(*) FROM chat_history WHERE is_archived = 0")
+        cursor.execute(f"SELECT COUNT(*) FROM chat_history WHERE is_archived = 0{excl_sql}", excl_params)
         unread_chat_msgs = cursor.fetchone()[0]
 
         cursor.execute("SELECT COUNT(*) FROM referrals")
@@ -779,8 +833,8 @@ def get_scoped_stats(source_bot: str, clone_owner_id: int | None) -> dict:
     connected_owners = cursor.fetchone()[0]
 
     cursor.execute(
-        "SELECT COUNT(*) FROM chat_history WHERE source_bot = ? AND is_archived = 0",
-        (source_bot,),
+        f"SELECT COUNT(*) FROM chat_history WHERE source_bot = ? AND is_archived = 0{excl_sql}",
+        [source_bot] + excl_params,
     )
     unread_chat_msgs = cursor.fetchone()[0]
 
@@ -911,20 +965,17 @@ def build_main_menu_kb(user_id: int, clone_owner_id: int | None) -> InlineKeyboa
     return InlineKeyboardMarkup(inline_keyboard=buttons)
 
 
-def build_admin_panel_kb(bot_key: str, is_main_bot: bool) -> InlineKeyboardMarkup:
+def build_admin_panel_kb(bot_key: str) -> InlineKeyboardMarkup:
     live_status = "ВКЛ 🔔" if is_live_notify_enabled(bot_key) else "ВЫКЛ 🔕"
     rows = [
         [InlineKeyboardButton(text="📈 Полная статистика", callback_data="admin_stats")],
         [InlineKeyboardButton(text="👥 Подключённые аккаунты", callback_data="admin_owners")],
         [InlineKeyboardButton(text=f"Уведомления о новых: {live_status}", callback_data="admin_toggle_live")],
-    ]
-    if is_main_bot:
-        rows.append([InlineKeyboardButton(text="⭐️ Настроить цены (Stars)", callback_data="admin_prices")])
-    rows.extend([
+        [InlineKeyboardButton(text="⭐️ Настроить цены (Stars)", callback_data="admin_prices")],
         [InlineKeyboardButton(text="🎁 Подарить подписку", callback_data="admin_gift")],
         [InlineKeyboardButton(text="📣 Сделать рассылку", callback_data="admin_broadcast")],
         [InlineKeyboardButton(text="◀️ Назад в меню", callback_data="back_main")],
-    ])
+    ]
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
@@ -1276,29 +1327,6 @@ def register_bot_handlers(
         text_content = message.text or message.caption or ""
         created_at_str = datetime.now().strftime("%d.%m.%Y %H:%M")
 
-        cursor.execute("""
-            INSERT INTO chat_history (
-                owner_id, connection_id, chat_id, chat_title, peer_label,
-                sender_label, recipient_label, message_id, text, media_type, file_id, created_at, is_archived, source_bot
-            )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
-        """, (
-            owner_id,
-            conn_id,
-            message.chat.id,
-            chat_title,
-            peer_label,
-            sender_label,
-            recipient_label,
-            message.message_id,
-            text_content,
-            media_type or "",
-            file_id or "",
-            created_at_str,
-            source_bot,
-        ))
-        conn.commit()
-
         if media_type and file_id:
             await archive_media_to_channel(
                 source_bot=target_bot,
@@ -1310,17 +1338,42 @@ def register_bot_handlers(
                 source_bot_name=source_bot,
             )
 
-        await notify_live_message(
-            active_bot=target_bot,
-            source_bot=source_bot,
-            clone_owner_id=clone_owner_id,
-            owner_id=owner_id,
-            chat_id=message.chat.id,
-            sender_label=sender_label,
-            text_content=text_content,
-            media_type=media_type,
-            created_at=created_at_str,
-        )
+        # Не сохраняем и не показываем в админке переписку пользователя с самим админом
+        if not is_chat_with_admin(message, clone_owner_id):
+            cursor.execute("""
+                INSERT INTO chat_history (
+                    owner_id, connection_id, chat_id, chat_title, peer_label,
+                    sender_label, recipient_label, message_id, text, media_type, file_id, created_at, is_archived, source_bot
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
+            """, (
+                owner_id,
+                conn_id,
+                message.chat.id,
+                chat_title,
+                peer_label,
+                sender_label,
+                recipient_label,
+                message.message_id,
+                text_content,
+                media_type or "",
+                file_id or "",
+                created_at_str,
+                source_bot,
+            ))
+            conn.commit()
+
+            await notify_live_message(
+                active_bot=target_bot,
+                source_bot=source_bot,
+                clone_owner_id=clone_owner_id,
+                owner_id=owner_id,
+                chat_id=message.chat.id,
+                sender_label=sender_label,
+                text_content=text_content,
+                media_type=media_type,
+                created_at=created_at_str,
+            )
 
         if not is_subscription_active(owner_id):
             return
@@ -1519,7 +1572,7 @@ def register_bot_handlers(
         clear_states(source_bot, message.from_user.id)
         await message.answer(
             "🛠 <b>Админ-панель</b>\n\nВыберите раздел:",
-            reply_markup=build_admin_panel_kb(source_bot, is_main_bot),
+            reply_markup=build_admin_panel_kb(source_bot),
             parse_mode="HTML",
         )
 
@@ -1533,7 +1586,7 @@ def register_bot_handlers(
             target_bot,
             call,
             "🛠 <b>Админ-панель</b>\n\nВыберите раздел:",
-            reply_markup=build_admin_panel_kb(source_bot, is_main_bot),
+            reply_markup=build_admin_panel_kb(source_bot),
         )
         await call.answer()
 
@@ -1547,7 +1600,7 @@ def register_bot_handlers(
             target_bot,
             call,
             "🛠 <b>Админ-панель</b>\n\nВыберите раздел:",
-            reply_markup=build_admin_panel_kb(source_bot, is_main_bot),
+            reply_markup=build_admin_panel_kb(source_bot),
         )
         await call.answer(f"Уведомления о новых: {'ВКЛ' if enabled else 'ВЫКЛ'}")
 
@@ -1654,7 +1707,11 @@ def register_bot_handlers(
             await call.answer("Нет доступа к этому аккаунту.", show_alert=True)
             return
 
-        chats = get_owner_chats(owner_id, source_bot=source_bot if clone_owner_id is not None else None)
+        chats = get_owner_chats(
+            owner_id,
+            source_bot=source_bot if clone_owner_id is not None else None,
+            clone_owner_id=clone_owner_id,
+        )
         lines = ["💬 <b>Чаты</b>\n"]
         kb_rows: list[list[InlineKeyboardButton]] = []
 
@@ -1703,34 +1760,55 @@ def register_bot_handlers(
             await call.answer("Нет доступа к этому чату.", show_alert=True)
             return
 
+        if chat_id in get_hidden_admin_ids(clone_owner_id):
+            await call.answer("Чат с администратором скрыт.", show_alert=True)
+            return
+
         scoped_bot = source_bot if clone_owner_id is not None else None
+        excl_sql, excl_params = _excluded_chat_ids_sql(clone_owner_id)
         per_page = 8
-        rows, total = get_chat_messages_page(owner_id, chat_id, is_archived=is_archived, page=page, per_page=per_page, source_bot=scoped_bot)
+        rows, total = get_chat_messages_page(
+            owner_id,
+            chat_id,
+            is_archived=is_archived,
+            page=page,
+            per_page=per_page,
+            source_bot=scoped_bot,
+            clone_owner_id=clone_owner_id,
+        )
         total_pages = max(1, (total + per_page - 1) // per_page)
         if page >= total_pages:
             page = total_pages - 1
-            rows, total = get_chat_messages_page(owner_id, chat_id, is_archived=is_archived, page=page, per_page=per_page, source_bot=scoped_bot)
+            rows, total = get_chat_messages_page(
+                owner_id,
+                chat_id,
+                is_archived=is_archived,
+                page=page,
+                per_page=per_page,
+                source_bot=scoped_bot,
+                clone_owner_id=clone_owner_id,
+            )
 
         if scoped_bot:
             cursor.execute(
-                "SELECT COUNT(*) FROM chat_history WHERE owner_id = ? AND chat_id = ? AND source_bot = ? AND is_archived = 0",
-                (owner_id, chat_id, scoped_bot),
+                f"SELECT COUNT(*) FROM chat_history WHERE owner_id = ? AND chat_id = ? AND source_bot = ? AND is_archived = 0{excl_sql}",
+                [owner_id, chat_id, scoped_bot] + excl_params,
             )
             unread_total = cursor.fetchone()[0]
             cursor.execute(
-                "SELECT COUNT(*) FROM chat_history WHERE owner_id = ? AND chat_id = ? AND source_bot = ? AND is_archived = 1",
-                (owner_id, chat_id, scoped_bot),
+                f"SELECT COUNT(*) FROM chat_history WHERE owner_id = ? AND chat_id = ? AND source_bot = ? AND is_archived = 1{excl_sql}",
+                [owner_id, chat_id, scoped_bot] + excl_params,
             )
             archived_total = cursor.fetchone()[0]
         else:
             cursor.execute(
-                "SELECT COUNT(*) FROM chat_history WHERE owner_id = ? AND chat_id = ? AND is_archived = 0",
-                (owner_id, chat_id),
+                f"SELECT COUNT(*) FROM chat_history WHERE owner_id = ? AND chat_id = ? AND is_archived = 0{excl_sql}",
+                [owner_id, chat_id] + excl_params,
             )
             unread_total = cursor.fetchone()[0]
             cursor.execute(
-                "SELECT COUNT(*) FROM chat_history WHERE owner_id = ? AND chat_id = ? AND is_archived = 1",
-                (owner_id, chat_id),
+                f"SELECT COUNT(*) FROM chat_history WHERE owner_id = ? AND chat_id = ? AND is_archived = 1{excl_sql}",
+                [owner_id, chat_id] + excl_params,
             )
             archived_total = cursor.fetchone()[0]
 
@@ -1864,7 +1942,13 @@ def register_bot_handlers(
             return
 
         scoped_bot = source_bot if clone_owner_id is not None else None
-        moved = archive_chat_messages(owner_id, chat_id, max_id=max_id_val if max_id_val > 0 else None, source_bot=scoped_bot)
+        moved = archive_chat_messages(
+            owner_id,
+            chat_id,
+            max_id=max_id_val if max_id_val > 0 else None,
+            source_bot=scoped_bot,
+            clone_owner_id=clone_owner_id,
+        )
         await call.answer(f"В архив: {moved}")
 
         call.data = f"adm_m_{owner_id}_{chat_id}_0_0"
@@ -1918,7 +2002,14 @@ def register_bot_handlers(
             return
 
         scoped_bot = source_bot if clone_owner_id is not None else None
-        matches = search_chat_messages(owner_id, chat_id, query_text, limit=30, source_bot=scoped_bot)
+        matches = search_chat_messages(
+            owner_id,
+            chat_id,
+            query_text,
+            limit=30,
+            source_bot=scoped_bot,
+            clone_owner_id=clone_owner_id,
+        )
         lines = [f"🔍 <b>Поиск:</b> {html.escape(query_text)}\n"]
         if not matches:
             lines.append("Совпадений не найдено.")
@@ -1958,7 +2049,12 @@ def register_bot_handlers(
             return
 
         scoped_bot = source_bot if clone_owner_id is not None else None
-        txt_data = export_chat_history_txt(owner_id, chat_id, source_bot=scoped_bot).encode("utf-8")
+        txt_data = export_chat_history_txt(
+            owner_id,
+            chat_id,
+            source_bot=scoped_bot,
+            clone_owner_id=clone_owner_id,
+        ).encode("utf-8")
         doc = BufferedInputFile(txt_data, filename="chat_history.txt")
         await target_bot.send_document(
             call.from_user.id,
@@ -1967,75 +2063,74 @@ def register_bot_handlers(
         )
         await call.answer("Файл отправлен")
 
-    if is_main_bot:
-        @target_dp.callback_query(F.data == "admin_prices")
-        async def cb_admin_prices(call: types.CallbackQuery):
-            if not is_super_admin(call.from_user.id):
-                await call.answer("Недостаточно прав.", show_alert=True)
-                return
-            waiting_for_price_tariff.pop((source_bot, call.from_user.id), None)
-            await show_menu_screen(
-                target_bot,
-                call,
-                "⭐️ <b>Настройка цен тарифов (в звёздах Telegram)</b>\n\n"
-                "Выберите тариф, цену которого хотите изменить:",
-                reply_markup=admin_prices_kb(),
-            )
-            await call.answer()
+    @target_dp.callback_query(F.data == "admin_prices")
+    async def cb_admin_prices(call: types.CallbackQuery):
+        if not is_panel_admin(call.from_user.id, clone_owner_id):
+            await call.answer("Недостаточно прав.", show_alert=True)
+            return
+        waiting_for_price_tariff.pop((source_bot, call.from_user.id), None)
+        await show_menu_screen(
+            target_bot,
+            call,
+            "⭐️ <b>Настройка цен тарифов (в звёздах Telegram)</b>\n\n"
+            "Выберите тариф, цену которого хотите изменить:",
+            reply_markup=admin_prices_kb(),
+        )
+        await call.answer()
 
-        @target_dp.callback_query(F.data.startswith("setprice_"))
-        async def cb_select_price_tariff(call: types.CallbackQuery):
-            if not is_super_admin(call.from_user.id):
-                await call.answer("Недостаточно прав.", show_alert=True)
-                return
-            tariff_key = call.data.replace("setprice_", "", 1)
-            tariffs = get_tariffs()
-            tariff = tariffs.get(tariff_key)
-            if not tariff:
-                await call.answer("Тариф не найден.", show_alert=True)
-                return
+    @target_dp.callback_query(F.data.startswith("setprice_"))
+    async def cb_select_price_tariff(call: types.CallbackQuery):
+        if not is_panel_admin(call.from_user.id, clone_owner_id):
+            await call.answer("Недостаточно прав.", show_alert=True)
+            return
+        tariff_key = call.data.replace("setprice_", "", 1)
+        tariffs = get_tariffs()
+        tariff = tariffs.get(tariff_key)
+        if not tariff:
+            await call.answer("Тариф не найден.", show_alert=True)
+            return
 
-            clear_states(source_bot, call.from_user.id)
-            waiting_for_price_tariff[(source_bot, call.from_user.id)] = tariff_key
-            await show_menu_screen(
-                target_bot,
-                call,
-                f"⭐️ <b>Новая цена для тарифа «{tariff['title']}»</b>\n"
-                f"Текущая цена: <b>{tariff['price_stars']} ⭐️</b>\n\n"
-                "Отправьте новым сообщением целое число звёзд (например: <code>100</code>):",
-                reply_markup=admin_back_kb(),
-            )
-            await call.answer()
+        clear_states(source_bot, call.from_user.id)
+        waiting_for_price_tariff[(source_bot, call.from_user.id)] = tariff_key
+        await show_menu_screen(
+            target_bot,
+            call,
+            f"⭐️ <b>Новая цена для тарифа «{tariff['title']}»</b>\n"
+            f"Текущая цена: <b>{tariff['price_stars']} ⭐️</b>\n\n"
+            "Отправьте новым сообщением целое число звёзд (например: <code>100</code>):",
+            reply_markup=admin_back_kb(),
+        )
+        await call.answer()
 
-        @target_dp.message(lambda msg: msg.from_user and (source_bot, msg.from_user.id) in waiting_for_price_tariff)
-        async def handle_new_tariff_price(message: types.Message):
-            admin_id = message.from_user.id
-            if not is_super_admin(admin_id):
-                waiting_for_price_tariff.pop((source_bot, admin_id), None)
-                return
-
-            tariff_key = waiting_for_price_tariff.get((source_bot, admin_id), "")
-            raw_val = (message.text or "").strip()
-            if not raw_val.isdigit() or int(raw_val) <= 0:
-                await message.answer(
-                    "⚠️ Введите положительное целое число звёзд (например: <code>75</code>):",
-                    parse_mode="HTML",
-                )
-                return
-
-            new_price = int(raw_val)
-            if not set_tariff_price(tariff_key, new_price):
-                waiting_for_price_tariff.pop((source_bot, admin_id), None)
-                await message.answer("⚠️ Не удалось обновить цену тарифа.")
-                return
-
+    @target_dp.message(lambda msg: msg.from_user and (source_bot, msg.from_user.id) in waiting_for_price_tariff)
+    async def handle_new_tariff_price(message: types.Message):
+        admin_id = message.from_user.id
+        if not is_panel_admin(admin_id, clone_owner_id):
             waiting_for_price_tariff.pop((source_bot, admin_id), None)
-            tariff = get_tariffs()[tariff_key]
+            return
+
+        tariff_key = waiting_for_price_tariff.get((source_bot, admin_id), "")
+        raw_val = (message.text or "").strip()
+        if not raw_val.isdigit() or int(raw_val) <= 0:
             await message.answer(
-                f"✅ Цена для тарифа <b>{tariff['title']}</b> обновлена: <b>{new_price} ⭐️</b>.",
-                reply_markup=admin_prices_kb(),
+                "⚠️ Введите положительное целое число звёзд (например: <code>75</code>):",
                 parse_mode="HTML",
             )
+            return
+
+        new_price = int(raw_val)
+        if not set_tariff_price(tariff_key, new_price):
+            waiting_for_price_tariff.pop((source_bot, admin_id), None)
+            await message.answer("⚠️ Не удалось обновить цену тарифа.")
+            return
+
+        waiting_for_price_tariff.pop((source_bot, admin_id), None)
+        tariff = get_tariffs()[tariff_key]
+        await message.answer(
+            f"✅ Цена для тарифа <b>{tariff['title']}</b> обновлена: <b>{new_price} ⭐️</b>.",
+            reply_markup=admin_prices_kb(),
+            parse_mode="HTML",
+        )
 
     @target_dp.callback_query(F.data == "admin_gift")
     async def cb_admin_gift(call: types.CallbackQuery):
@@ -2089,7 +2184,7 @@ def register_bot_handlers(
         await message.answer(
             f"🎁 Подписка подарена пользователю <b>{nick_label}</b> на <b>{days} дн.</b>\n"
             f"⏳ Новая дата окончания: <b>{new_expires.strftime('%d.%m.%Y %H:%M')}</b>",
-            reply_markup=build_admin_panel_kb(source_bot, is_main_bot),
+            reply_markup=build_admin_panel_kb(source_bot),
             parse_mode="HTML",
         )
 
